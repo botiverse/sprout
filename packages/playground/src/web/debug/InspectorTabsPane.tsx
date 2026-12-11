@@ -18,9 +18,9 @@ import {
   estimateTokens,
 } from "@pika-lab/react";
 import type { SegmentedControlOption, TokenViewerToken, TokenViewerTone } from "@pika-lab/react";
-import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
-import { SPROUT_WORKLOAD_LIMITS } from "@sprout/core/ax";
-import type { SproutDeclaration } from "@sprout/protocol";
+import type { Diagnostic, V2SurfaceFrame } from "@sprout-build/core";
+import { SPROUT_WORKLOAD_LIMITS } from "@sprout-build/core/ax";
+import type { SproutDeclaration } from "@sprout-build/protocol";
 import { CheckCircleIcon, WifiIcon, WifiOffIcon } from "../chat/icons";
 import { CHAOS_FAULTS, LATENCY_OPTIONS, measureBudgetPct } from "./constants";
 import type { ChaosFaultMode, InspectorTabId } from "./constants";

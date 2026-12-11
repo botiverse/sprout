@@ -1,6 +1,6 @@
-import { StreamCompiler } from "@sprout/compiler";
-import type { ImportDescriptor } from "@sprout/compiler";
-import { projectOptimisticSnapshot } from "@sprout/protocol";
+import { StreamCompiler } from "@sprout-build/compiler";
+import type { ImportDescriptor } from "@sprout-build/compiler";
+import { projectOptimisticSnapshot } from "@sprout-build/protocol";
 import type {
   ActorIdentity,
   ComponentRegistryPolicy,
@@ -10,7 +10,7 @@ import type {
   SproutDeclaration,
   SproutOpRejectCode,
   ViewerSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type { HostManifest } from "../ax.js";
 import type { ModulePolicy } from "../modules.js";
 import { getDefaultSandboxPool } from "../pool.js";

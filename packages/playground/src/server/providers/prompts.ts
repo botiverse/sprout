@@ -1,7 +1,7 @@
 /**
- * Authoring system prompt builder for `@sprout/playground` across Pika, Raft UI, and Free HTML/CSS.
+ * Authoring system prompt builder for `@sprout-build/playground` across Pika, Raft UI, and Free HTML/CSS.
  */
-import { buildV2AuthoringContract } from "@sprout/core/ax";
+import { buildV2AuthoringContract } from "@sprout-build/core/ax";
 import { DESIGN_SYSTEM_ID } from "../../shared/constants";
 import {
   HOST_VISUAL_COMPONENT_NAMES,

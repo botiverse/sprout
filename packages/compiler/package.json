@@ -1,11 +1,19 @@
 {
-  "name": "@sprout/compiler",
-  "version": "0.2.0",
-  "private": true,
+  "name": "@sprout-build/compiler",
+  "version": "0.0.1",
   "description": "Tolerant incremental streaming JSX/TSX compiler and zero-exec header extractor for Sprout.",
-  "keywords": ["sprout", "genui", "compiler", "jsx", "tsx", "streaming"],
+  "keywords": [
+    "sprout",
+    "genui",
+    "compiler",
+    "jsx",
+    "tsx",
+    "streaming"
+  ],
   "homepage": "https://github.com/botiverse/sprout#readme",
-  "bugs": { "url": "https://github.com/botiverse/sprout/issues" },
+  "bugs": {
+    "url": "https://github.com/botiverse/sprout/issues"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -17,18 +25,31 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" },
-    "./extract": { "types": "./dist/extract.d.ts", "import": "./dist/extract.js", "default": "./dist/extract.js" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./extract": {
+      "types": "./dist/extract.d.ts",
+      "import": "./dist/extract.js",
+      "default": "./dist/extract.js"
+    },
     "./package.json": "./package.json"
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
   "dependencies": {
-    "@sprout/protocol": "workspace:*"
+    "@sprout-build/protocol": "workspace:*"
   },
   "devDependencies": {
     "esbuild": "0.28.2",

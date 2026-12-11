@@ -10,8 +10,8 @@ import type {
   SharedOpRequest,
   StaticTreeSnapshot,
   ViewerSnapshot,
-} from "@sprout/protocol";
-import type { Diagnostic, SproutRuntime } from "@sprout/core";
+} from "@sprout-build/protocol";
+import type { Diagnostic, SproutRuntime } from "@sprout-build/core";
 import type {
   HostConflictNotice,
   HostTransportFailureNotice,

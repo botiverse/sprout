@@ -1,5 +1,5 @@
 /**
- * Strictly deterministic, counting-only compile budgets for `@sprout/compiler`.
+ * Strictly deterministic, counting-only compile budgets for `@sprout-build/compiler`.
  *
  * No wall-clock (`Date.now()` / `performance.now()`) checks are ever used, so identical
  * source always produces identical results regardless of CPU speed or host load.

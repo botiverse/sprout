@@ -2,14 +2,14 @@ import { build } from "esbuild";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
-import { validateVNodeTree } from "@sprout/protocol";
+import { validateVNodeTree } from "@sprout-build/protocol";
 import type {
   LocalPendingOp,
   RejectedLocalOp,
   SharedOpRequest,
   VElement as ProtocolVElement,
   ViewerSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import {
   GUEST_RUNTIME_SOURCE,
   SproutRuntime,
@@ -31,7 +31,7 @@ beforeAll(async () => {
   await initEngine();
 });
 
-describe("@sprout/core runtime: guest bundle sync, extraction, shared state & slots", () => {
+describe("@sprout-build/core runtime: guest bundle sync, extraction, shared state & slots", () => {
   it("keeps generated GUEST_RUNTIME_SOURCE byte-for-byte in sync with src/guest/runtime.ts regardless of process.cwd() and unit-testable directly", async () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const pkgRoot = join(here, "..");
@@ -442,7 +442,7 @@ describe("@sprout/core runtime: guest bundle sync, extraction, shared state & sl
     expect(codes.has("PROP_DROPPED")).toBe(true);
     expect(codes.has("RESOURCE_BLOCKED")).toBe(true);
 
-    // Every surviving root node MUST strictly pass @sprout/protocol's validateVNodeTree!
+    // Every surviving root node MUST strictly pass @sprout-build/protocol's validateVNodeTree!
     for (const node of res.frame!.root) {
       const check = validateVNodeTree(node, TEST_CATALOG);
       expect(check, JSON.stringify(check.diagnostics)).toEqual({ ok: true, diagnostics: [] });

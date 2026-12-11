@@ -5,13 +5,13 @@ import type {
   LocalPendingOp,
   SharedStateSpec,
   StageStateSpec,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type {
   LocalOpMeta,
   SproutRuntime,
   SproutRuntimeCallbacks,
   V2SurfaceFrame,
-} from "@sprout/core";
+} from "@sprout-build/core";
 import { formatStageConsequence } from "../hostState.js";
 import {
   MAX_STAGE_NAME_CHARS,

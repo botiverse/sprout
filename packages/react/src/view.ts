@@ -1,6 +1,6 @@
 /**
- * Lazy-hydrating V2 view entry (`@sprout/react/view`).
- * Imports `@sprout/core` ONLY dynamically on hydration — zero QuickJS WASM in the initial chunk.
+ * Lazy-hydrating V2 view entry (`@sprout-build/react/view`).
+ * Imports `@sprout-build/core` ONLY dynamically on hydration — zero QuickJS WASM in the initial chunk.
  */
 export { SproutView } from "./SproutView.js";
 export type { SproutCoreModule, SproutViewHandle, SproutViewProps } from "./SproutView.js";

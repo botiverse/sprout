@@ -7,7 +7,7 @@
  * - HTTP-header CSP forbids `'unsafe-inline'`, forbids network egress (`connect-src 'none'`),
  *   and restricts scripts & styles strictly to a per-WebView 256-bit CSPRNG nonce.
  */
-import type { VNode } from "@sprout/protocol";
+import type { VNode } from "@sprout-build/protocol";
 
 export interface MobileSproutTheme {
   readonly mode: "light" | "dark";

@@ -17,10 +17,10 @@ import {
   LIST_REMOVE_UNDO_DELAY_MS,
   OFFLINE_READONLY_DELAY_MS,
   PENDING_INDICATOR_DELAY_MS,
-} from "@sprout/protocol";
-import { computeSourceHash } from "@sprout/protocol/vnode";
-import type { ViewerSnapshot } from "@sprout/protocol";
-import type { V2SurfaceFrame } from "@sprout/core";
+} from "@sprout-build/protocol";
+import { computeSourceHash } from "@sprout-build/protocol/vnode";
+import type { ViewerSnapshot } from "@sprout-build/protocol";
+import type { V2SurfaceFrame } from "@sprout-build/core";
 import { VIEW_HOST_COPY } from "../constants.js";
 import { isSlowKeyPaused, nextSvgScopePrefix, setSlowKeyPaused } from "../context.js";
 import { DefaultHostChrome, deriveHostTransparency, deriveStageBadge } from "../hostState.js";
@@ -52,7 +52,7 @@ import { useSourceAndTickSync } from "./useSourceAndTickSync.js";
 import { useSyncViewRefs, useViewRefs } from "./useViewRefs.js";
 import { useViewState } from "./useViewState.js";
 
-const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout/core");
+const defaultLoadCore = (): Promise<SproutCoreModule> => import("@sprout-build/core");
 const NOOP_SUB = () => () => {};
 const CLIENT_TRUE = () => true;
 const CLIENT_FALSE = () => false;

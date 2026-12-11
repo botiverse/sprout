@@ -1,5 +1,5 @@
-import type { ImportDescriptor } from "@sprout/compiler";
-import { renderPlainTextFallback, toWireOp } from "@sprout/protocol";
+import type { ImportDescriptor } from "@sprout-build/compiler";
+import { renderPlainTextFallback, toWireOp } from "@sprout-build/protocol";
 import type {
   FallbackOptions,
   LocalPendingOp,
@@ -9,7 +9,7 @@ import type {
   SproutOpRejectCode,
   StaticTreeSnapshot,
   ViewerSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import { extractSemanticView } from "../ax.js";
 import type { ExtractSemanticViewOptions, SemanticView } from "../ax.js";
 import { ModuleResolver } from "../modules.js";

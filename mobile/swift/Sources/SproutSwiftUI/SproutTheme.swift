@@ -4,7 +4,7 @@ import SwiftUI
 #endif
 
 /// Exact 12 WCAG-AA theme tokens aligned 1:1 with Web `SproutFrame.tsx`,
-/// `@sprout/mobile-shell` `style.ts`, and Android `SproutTheme.kt`.
+/// `@sprout-build/mobile-shell` `style.ts`, and Android `SproutTheme.kt`.
 public struct SproutThemeTokens: Equatable, Sendable {
     public let mode: String
     public let fgHex: String

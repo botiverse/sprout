@@ -5,14 +5,14 @@
  * - Guest rAF / timer tick scheduler with visibility & viewport suspension
  */
 import { useEffect } from "react";
-import type { ViewerSnapshot } from "@sprout/protocol";
+import type { ViewerSnapshot } from "@sprout-build/protocol";
 import type {
   Diagnostic,
   ModulePolicy,
   ModuleResolver,
   SproutRuntime,
   V2SurfaceFrame,
-} from "@sprout/core";
+} from "@sprout-build/core";
 import { BUILTIN_VIRTUAL_IMPORTS, VIEW_HOST_COPY } from "../constants.js";
 import { isSlowKeyPaused } from "../context.js";
 import { normalizeScopePrefixesJson, safeRenderFallback } from "./snapshotHelpers.js";

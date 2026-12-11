@@ -1,5 +1,5 @@
-import { compileSprout, extractSproutDeclaration } from "@sprout/compiler";
-import { computeSourceHash } from "@sprout/protocol";
+import { compileSprout, extractSproutDeclaration } from "@sprout-build/compiler";
+import { computeSourceHash } from "@sprout-build/protocol";
 import type { Diagnostic } from "../types.js";
 import {
   errorFrom,

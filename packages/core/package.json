@@ -1,11 +1,18 @@
 {
-  "name": "@sprout/core",
-  "version": "0.1.0",
-  "private": true,
+  "name": "@sprout-build/core",
+  "version": "0.0.1",
   "description": "Hardened QuickJS-WASM micro-React runtime, VNode sanitizer, SandboxPool, and AX diagnostics for Sprout.",
-  "keywords": ["sprout", "genui", "quickjs", "sandbox", "runtime"],
+  "keywords": [
+    "sprout",
+    "genui",
+    "quickjs",
+    "sandbox",
+    "runtime"
+  ],
   "homepage": "https://github.com/botiverse/sprout#readme",
-  "bugs": { "url": "https://github.com/botiverse/sprout/issues" },
+  "bugs": {
+    "url": "https://github.com/botiverse/sprout/issues"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -17,12 +24,29 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" },
-    "./types": { "types": "./dist/types.d.ts", "import": "./dist/types.js", "default": "./dist/types.js" },
-    "./ax": { "types": "./dist/ax.d.ts", "import": "./dist/ax.js", "default": "./dist/ax.js" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./types": {
+      "types": "./dist/types.d.ts",
+      "import": "./dist/types.js",
+      "default": "./dist/types.js"
+    },
+    "./ax": {
+      "types": "./dist/ax.d.ts",
+      "import": "./dist/ax.js",
+      "default": "./dist/ax.js"
+    },
     "./package.json": "./package.json"
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
@@ -30,8 +54,8 @@
   },
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
-    "@sprout/compiler": "workspace:*",
-    "@sprout/protocol": "workspace:*",
+    "@sprout-build/compiler": "workspace:*",
+    "@sprout-build/protocol": "workspace:*",
     "quickjs-emscripten-core": "0.32.0"
   },
   "devDependencies": {

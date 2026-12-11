@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { VElement } from "@sprout/protocol";
+import type { VElement } from "@sprout-build/protocol";
 import { describe, expect, it } from "vitest";
 import {
   ANDROID_SHELL_ORIGIN,
@@ -30,7 +30,7 @@ function setupHost(opts?: { requireTrustedEvents?: boolean }) {
   return { root, sent, shell };
 }
 
-describe("@sprout/mobile-shell — Tier B Offline Restricted WebView Shell", () => {
+describe("@sprout-build/mobile-shell — Tier B Offline Restricted WebView Shell", () => {
   it("builds a strict HTTP-header nonce CSP with zero unsafe-inline and zero network egress", () => {
     const nonce = "AbCdEf0123456789_-XYZ9876543210";
     const csp = buildStrictShellCsp(nonce);

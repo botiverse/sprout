@@ -1,4 +1,4 @@
-import type { SchemaDiagnostic, SproutDeclaration } from "@sprout/protocol";
+import type { SchemaDiagnostic, SproutDeclaration } from "@sprout-build/protocol";
 import { DECLARATION_EXPORT_NAME, EXTRACT_LIMITS } from "../constants.js";
 
 export interface ExtractDiagnostic extends SchemaDiagnostic {

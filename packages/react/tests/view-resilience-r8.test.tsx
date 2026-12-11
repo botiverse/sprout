@@ -10,8 +10,8 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import { SproutStaticView } from "../src/static";
 import type { HostChromeRenderProps, SproutViewHandle } from "../src/view";
 import { SproutView } from "../src/view";
@@ -37,7 +37,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: resilience regression R8", () => {
+describe("@sprout-build/react view: resilience regression R8", () => {
   it("R8 (r2 should-fix #6–#14 + minor #1–#5): scopes pre-prefixed SVG IDs, blocks getter TOCTOU, rejects future warm cache, preserves Retry after Use mine, clears stale render-error frames, refreshes evicted theme, and intercepts auxclick", async () => {
     await sproutCore.initEngine();
 

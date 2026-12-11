@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { JsonViewer, ScrollArea } from "@pika-lab/react";
-import type { SealedSecretEnvelope } from "@sprout/react/view";
+import type { SealedSecretEnvelope } from "@sprout-build/react/view";
 import type { DesignSystemId } from "../hostRegistries";
 
 export interface InspectorPreviewPaneProps {

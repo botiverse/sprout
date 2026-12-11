@@ -3,7 +3,7 @@ import {
   isTransitionIrreversible,
   projectOptimisticSnapshot,
   toWireOp,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type {
   LocalPendingOp,
   RejectedLocalOp,
@@ -13,7 +13,7 @@ import type {
   ViewerFieldState,
   ViewerSnapshot,
   ViewerStageState,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type { GuestSharedOpIntent } from "../sandbox.js";
 import type { Diagnostic } from "../types.js";
 import { pushDiag, stageOrInvoke } from "./state.js";
@@ -168,7 +168,7 @@ export function reconcileConfirmedSnapshot(
 
 /**
  * Computes the expected server `field.seq` for an auto-`ifSeq` write, advancing global seq
- * identically to `@sprout/protocol`'s `applySharedOp` (`nextSeq = snapshot.seq + 1`) and
+ * identically to `@sprout-build/protocol`'s `applySharedOp` (`nextSeq = snapshot.seq + 1`) and
  * `projectOptimisticSnapshot`.
  */
 export function predictFieldSeq(s: RuntimeState, stateName: string): number | undefined {

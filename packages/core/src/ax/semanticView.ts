@@ -7,7 +7,7 @@ import type {
   ViewerSetState,
   ViewerSnapshot,
   ViewerStageState,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type { JsonValue } from "../types.js";
 import { safeJsonStringify, singleLine } from "./diagnosticTables.js";
 import { fmtHandle, formatDataKey, formatJsonValueInline, sanitizeHeaderToken } from "./inbound.js";

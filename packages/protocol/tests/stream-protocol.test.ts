@@ -44,7 +44,7 @@ function feedSegmenter(text: string, chunkSizes: number[], messageId = "m10"): {
   return { events: [...events], parts: reduced };
 }
 
-describe("@sprout/protocol/stream", () => {
+describe("@sprout-build/protocol/stream", () => {
   it("streams prose & sprout TSX with zero partial-fence flash across 1-char, 3-char, CRLF, and full-chunk splits", () => {
     const sample = [
       "Here is an interactive planner:",

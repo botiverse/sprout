@@ -1,5 +1,5 @@
 /**
- * Pluggable LLM providers barrel for `@sprout/playground`.
+ * Pluggable LLM providers barrel for `@sprout-build/playground`.
  */
 export {
   PIKA_COMPONENT_NAMES,

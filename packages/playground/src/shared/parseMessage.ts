@@ -1,6 +1,6 @@
 /**
  * Unified CommonMark-compliant fenced code-block parser shared by both
- * `@sprout/playground` server (`server.ts`) and web client (`ChannelPane.tsx`).
+ * `@sprout-build/playground` server (`server.ts`) and web client (`ChannelPane.tsx`).
  *
  * Guarantees:
  * - Single source of truth for `surfaceId` (`${messageId}-${segmentIndex}`) indexing.

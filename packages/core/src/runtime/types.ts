@@ -1,9 +1,9 @@
-import type { ImportDescriptor } from "@sprout/compiler";
+import type { ImportDescriptor } from "@sprout-build/compiler";
 import {
   PROTOCOL_VERSION,
   createInitialSnapshot,
   projectSnapshotForViewer,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type {
   ActorIdentity,
   ComponentRegistryPolicy,
@@ -15,7 +15,7 @@ import type {
   SproutDeclaration,
   SproutOpRejectCode,
   ViewerSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type { HostManifest } from "../ax.js";
 import type { ModulePolicy } from "../modules.js";
 import type { SandboxPool } from "../pool.js";
@@ -48,7 +48,7 @@ export type HostOpSubmitResult =
 export interface SproutRuntimeCallbacks {
   /** Called with a protocol-clean wire op (never contains `sourceNodeId` or local metadata). */
   onSharedOp?(wireOp: SharedOpRequest, meta: LocalOpMeta): void;
-  /** Called when a local op is rejected immediately by `@sprout/protocol` optimistic validation. */
+  /** Called when a local op is rejected immediately by `@sprout-build/protocol` optimistic validation. */
   onLocalOpRejected?(rejection: RejectedLocalOp, sourceNodeId?: string): void;
   /** Called when a `list.remove` op enters the local 5s undo window before wire send. */
   onDelayedRemoveQueued?(localOp: LocalPendingOp): void;

@@ -13,7 +13,7 @@ import {
   hasLoneSurrogate,
   isAllowedVNodeEvent,
   scopeCss,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type {
   CssShapeBudget,
   HostComponentRules,
@@ -22,7 +22,7 @@ import type {
   StaticTreeSnapshot,
   VJsonValue,
   VPropValue,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import { ALLOWED_INBOUND_GUEST_DIAG_CODE_SET } from "../constants.js";
 import type { Diagnostic } from "../types.js";
 import {

@@ -8,8 +8,8 @@ import type {
   SharedOpRequest,
   SproutOpRejectCode,
   ViewerSnapshot,
-} from "@sprout/protocol";
-import type { LocalOpMeta, SproutRuntime, V2SurfaceFrame } from "@sprout/core";
+} from "@sprout-build/protocol";
+import type { LocalOpMeta, SproutRuntime, V2SurfaceFrame } from "@sprout-build/core";
 import { formatRejectCodeMessage, formatTransportErrorMessage } from "../hostState.js";
 import { MAX_STAGE_NAME_CHARS, sanitizeHostDisplayText } from "../hostText.js";
 import type {

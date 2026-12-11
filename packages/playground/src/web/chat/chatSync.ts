@@ -1,14 +1,14 @@
 /**
- * Pure multi-chat synchronization and bottom-stick scroll helpers for @sprout/playground (Sprout V2).
+ * Pure multi-chat synchronization and bottom-stick scroll helpers for @sprout-build/playground (Sprout V2).
  */
-import type { SharedSnapshot } from "@sprout/protocol";
+import type { SharedSnapshot } from "@sprout-build/protocol";
 import {
   SPROUT_STREAM_EVENT_TYPE,
   applyStreamEventToParts,
   collectReasoningFromParts,
   reconstructContentFromParts,
-} from "@sprout/protocol/stream";
-import type { SproutStreamEvent, SproutStreamPart } from "@sprout/protocol/stream";
+} from "@sprout-build/protocol/stream";
+import type { SproutStreamEvent, SproutStreamPart } from "@sprout-build/protocol/stream";
 
 export type ChatDesignSystemId = "raft-ui" | "pika" | "open";
 

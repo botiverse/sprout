@@ -1,15 +1,15 @@
 /**
  * Zero-QuickJS static renderer (`<SproutStaticView>`) for Path A cached snapshots,
- * historical cards, and read-only previews. Never imports `@sprout/core` or QuickJS.
+ * historical cards, and read-only previews. Never imports `@sprout-build/core` or QuickJS.
  */
 import { useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent, ReactNode, RefObject } from "react";
 import { createPortal } from "react-dom";
-import { inspectStaticFrameInput, isSafeHttpUrl } from "@sprout/protocol/vnode";
+import { inspectStaticFrameInput, isSafeHttpUrl } from "@sprout-build/protocol/vnode";
 import type {
   VNode as ProtocolVNode,
   StaticTreeSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import {
   SproutViewContext,
   enqueueSlowVerify,

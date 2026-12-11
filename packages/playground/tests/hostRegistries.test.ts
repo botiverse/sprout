@@ -1,10 +1,10 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeAll, describe, expect, it } from "vitest";
-import { SproutRuntime, initEngine } from "@sprout/core";
-import { validateVNodeTree } from "@sprout/protocol";
-import type { ActorIdentity } from "@sprout/protocol";
-import { SproutStaticView } from "@sprout/react/static";
+import { SproutRuntime, initEngine } from "@sprout-build/core";
+import { validateVNodeTree } from "@sprout-build/protocol";
+import type { ActorIdentity } from "@sprout-build/protocol";
+import { SproutStaticView } from "@sprout-build/react/static";
 import {
   HOST_VISUAL_COMPONENT_NAMES,
   PIKA_COMPONENT_NAMES,
@@ -33,7 +33,7 @@ const TEST_ACTOR: ActorIdentity = {
   isAgent: false,
 };
 
-describe("@sprout/playground thin-passthrough host component registries", () => {
+describe("@sprout-build/playground thin-passthrough host component registries", () => {
   beforeAll(async () => {
     await initEngine();
   });

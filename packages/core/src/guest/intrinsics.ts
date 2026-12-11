@@ -4,7 +4,7 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import { MAX_JSON_PROP_DEPTH, MAX_JSON_PROP_NODES } from "@sprout/protocol";
+import { MAX_JSON_PROP_DEPTH, MAX_JSON_PROP_NODES } from "@sprout-build/protocol";
 import { HOST_BRIDGE_GLOBAL } from "../constants.js";
 import type {
   GuestCoreHelpers,

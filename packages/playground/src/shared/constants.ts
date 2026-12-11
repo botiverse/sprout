@@ -1,6 +1,6 @@
 /**
  * Single-source-of-truth protocol, route, WebSocket frame, storage, UI mode,
- * host-action, and visual constants shared between `@sprout/playground` server and web.
+ * host-action, and visual constants shared between `@sprout-build/playground` server and web.
  */
 
 export const WS_PROTOCOL = "sprout.v1" as const;

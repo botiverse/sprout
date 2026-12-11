@@ -10,7 +10,7 @@ import {
   MAX_TEXT_NODE_CHARS,
   MAX_VNODE_COUNT,
   MAX_VNODE_DEPTH,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type { GuestEventHelpers } from "./events.js";
 import type { GuestHooksModule } from "./hooks.js";
 import type { GuestJsxPrimitives } from "./jsx.js";

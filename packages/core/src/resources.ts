@@ -1,14 +1,14 @@
 /**
  * Resource URL policy & validation on both sides of the host's resolver.
  *
- * Single-sources inline data-URL image validation (`inlineImage`) from `@sprout/protocol`
+ * Single-sources inline data-URL image validation (`inlineImage`) from `@sprout-build/protocol`
  * so sanitizer, host resolver, and cross-platform static renderers never drift.
  */
 import {
   MAX_INLINE_IMAGE_PIXELS,
   MAX_INLINE_IMAGE_SIDE,
   inlineImage,
-} from "@sprout/protocol/vnode";
+} from "@sprout-build/protocol/vnode";
 import { MAX_ATTRIBUTE_TEXT } from "./types.js";
 import type { ResourceKind } from "./types.js";
 

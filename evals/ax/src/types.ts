@@ -1,7 +1,7 @@
 /**
  * Types for the Sprout Generic AX multi-model evaluation benchmark (Suites A/B/C/D + ablations).
  */
-import type { DiagnosticCode } from "@sprout/core/types";
+import type { DiagnosticCode } from "@sprout-build/core/types";
 
 export type HostKind = "solo" | "group";
 
@@ -74,7 +74,7 @@ export interface SuiteDCase {
   readonly id: string;
   readonly category: SuiteDCategory;
   readonly description: string;
-  /** Formatted §3 inbound message produced via `@sprout/core/ax` `formatSurfaceInbound`. */
+  /** Formatted §3 inbound message produced via `@sprout-build/core/ax` `formatSurfaceInbound`. */
   readonly inboundText: string;
   /** Available simulated host tools declared in the prompt (for D1/D2). */
   readonly tools?: readonly {

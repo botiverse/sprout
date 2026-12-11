@@ -1,4 +1,4 @@
-import type { ImportDescriptor } from "@sprout/compiler";
+import type { ImportDescriptor } from "@sprout-build/compiler";
 import { SPROUT_WORKLOAD_LIMITS } from "../limits.js";
 import type { Diagnostic } from "../types.js";
 import { esmBundleToCjs } from "./esmToCjs.js";
@@ -52,7 +52,7 @@ export class ModuleResolver {
   }
 
   /**
-   * Resolves and prefetches all imported modules discovered by `@sprout/compiler` in parallel.
+   * Resolves and prefetches all imported modules discovered by `@sprout-build/compiler` in parallel.
    * Returns a synchronous `Record<specifier, source>` ready for `SproutRuntime.registerModules()`.
    */
   async prefetchImports(imports: readonly ImportDescriptor[]): Promise<PrefetchResult> {

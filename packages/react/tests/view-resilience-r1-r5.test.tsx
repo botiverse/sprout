@@ -10,9 +10,9 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
-import { computeSourceHash } from "@sprout/protocol/vnode";
+import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
+import { computeSourceHash } from "@sprout-build/protocol/vnode";
 import { SproutStaticView } from "../src/static";
 import type { SproutComponentRegistry, SproutViewHandle } from "../src/view";
 import { SproutView } from "../src/view";
@@ -43,7 +43,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: resilience regressions R1-R5", () => {
+describe("@sprout-build/react view: resilience regressions R1-R5", () => {
   it("R1 (must-fix #1, #2, #17): isolates component render crashes, blocks <title> outside <svg>, handles 130k children & malformed shapes without crashing", async () => {
     const { root, el } = makeMount();
 

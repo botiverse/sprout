@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { formatSurfaceInbound } from "../src/ax";
 
-describe("@sprout/core/ax: formatSurfaceInbound", () => {
+describe("@sprout-build/core/ax: formatSurfaceInbound", () => {
   it("Scenario A: active surface with 0 unread submits omits Next: even if nextAction is supplied", () => {
     const out = formatSurfaceInbound({
       id: "sf_91a2",

@@ -7,8 +7,8 @@ import type {
   VNode as ProtocolVNode,
   SharedOpRequest,
   SproutDeclaration,
-} from "@sprout/protocol";
-import type { SproutRuntime } from "@sprout/core";
+} from "@sprout-build/protocol";
+import type { SproutRuntime } from "@sprout-build/core";
 import { INPUT_TAGS, isPlainRecord, readOwnData } from "../constants.js";
 import { MAX_STAGE_NAME_CHARS, sanitizeHostDisplayText } from "../hostText.js";
 import type { ActiveDispatchInput, InputArgsKind, InputOpBinding } from "./types.js";

@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { validateVNodeTree } from "@sprout/protocol";
-import type { RejectedLocalOp, SharedOpRequest } from "@sprout/protocol";
+import { validateVNodeTree } from "@sprout-build/protocol";
+import type { RejectedLocalOp, SharedOpRequest } from "@sprout-build/protocol";
 import { SproutRuntime, initEngine, installGuestRuntime, sanitizeV2Frame } from "../src/index";
 import type { GuestGlobal } from "../src/index";
 import {
@@ -15,7 +15,7 @@ beforeAll(async () => {
   await initEngine();
 });
 
-describe("@sprout/core runtime: security floor, toJSON defense, guarded sync & SVG scope", () => {
+describe("@sprout-build/core runtime: security floor, toJSON defense, guarded sync & SVG scope", () => {
   it("enforces V2 security floor: origin checks, prototype-pollution resilience, rate cap, CPU interrupt, and zero-rerun theme switch", () => {
     const ops: SharedOpRequest[] = [];
     const links: string[] = [];
@@ -540,7 +540,7 @@ describe("@sprout/core runtime: security floor, toJSON defense, guarded sync & S
       rt.dispose();
       expect(res.error).toBeUndefined();
       expect(res.frame).not.toBeNull();
-      // Output MUST pass `@sprout/protocol`'s `validateVNodeTree` cleanly!
+      // Output MUST pass `@sprout-build/protocol`'s `validateVNodeTree` cleanly!
       expect(validateVNodeTree(res.frame!.root[0]!, TEST_CATALOG).ok).toBe(true);
       const grads = collectV2ByTag(res.frame!.root, "linearGradient");
       expect(grads).toHaveLength(3);

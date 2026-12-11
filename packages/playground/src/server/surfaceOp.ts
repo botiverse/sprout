@@ -1,13 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { extractSproutDeclaration } from "@sprout/compiler/extract";
+import { extractSproutDeclaration } from "@sprout-build/compiler/extract";
 import {
   applySharedOp,
   createInitialSnapshot,
   formatSharedStateForAgent,
   projectSnapshotForViewer,
   renderPlainTextFallback,
-} from "@sprout/protocol";
-import type { SharedOpRequest } from "@sprout/protocol";
+} from "@sprout-build/protocol";
+import type { SharedOpRequest } from "@sprout-build/protocol";
 import { WS_FRAME_TYPE } from "../shared/constants";
 import { jsonResponse, readBody } from "./auth";
 import { normalizeDesignSystem } from "./providers";

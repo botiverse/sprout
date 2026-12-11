@@ -1,8 +1,8 @@
-import { scopeElementId } from "@sprout/protocol";
+import { scopeElementId } from "@sprout-build/protocol";
 import type {
   ComponentRegistryPolicy,
   VNode as ProtocolVNode,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type { ResourcePolicy } from "../resources.js";
 import type { Diagnostic, ResolveResource } from "../types.js";
 

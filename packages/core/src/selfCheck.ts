@@ -1,7 +1,7 @@
 /**
  * Phase 1E Pre-Send Self-Check Tool (`selfCheckSprout`):
  * Lets an authoring Agent verify a Sprout TSX component before sending it to users:
- * - Static header extraction & strict compile (`@sprout/compiler`)
+ * - Static header extraction & strict compile (`@sprout-build/compiler`)
  * - Optional parallel Multi-CDN / Local Mirror module prefetch
  * - Isolated QuickJS sandbox execution & strict VNode sanitization
  * - Optional interactive click probe (verifying controls are live, not dead mockups)
@@ -9,8 +9,8 @@
  * - Deterministic workload telemetry (node count, tree depth, memory bytes, render ms)
  * - Optional host-provided visual screenshot hook (e.g. headless Chromium 390px/780px PNGs)
  */
-import { compileSprout } from "@sprout/compiler";
-import type { ImportDescriptor } from "@sprout/compiler";
+import { compileSprout } from "@sprout-build/compiler";
+import type { ImportDescriptor } from "@sprout-build/compiler";
 import type {
   ActorIdentity,
   SproutDeclaration,
@@ -18,7 +18,7 @@ import type {
   VNode,
   ComponentRegistryPolicy,
   ViewerSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import {
   formatDiagnosticsForAgent,
   formatSemanticView,

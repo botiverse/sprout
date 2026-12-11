@@ -1,7 +1,7 @@
 /**
  * CJK IME Composition Guard, Focused-Draft Preservation, Caret Reporting & Conflict Mirror.
  *
- * Mirrors Web `@sprout/react`'s `textInput.tsx` guarantees inside the mobile Tier B shell:
+ * Mirrors Web `@sprout-build/react`'s `textInput.tsx` guarantees inside the mobile Tier B shell:
  * - Suppresses `input` / `Enter` dispatches while CJK IME composition is active
  *   (`compositionstart` -> `compositionend`, `ev.isComposing`, or `keyCode === 229`).
  * - Preserves an actively focused text control's local draft when an incoming server patch

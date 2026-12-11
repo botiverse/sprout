@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 import { AttentionDot, Button, Kbd, Popover, SegmentedControl, Select, Tag, Tooltip } from "@pika-lab/react";
 import type { AttentionDotType, PikaTheme, ThemeMode } from "@pika-lab/react";
-import type { AnonymityMode } from "@sprout/protocol";
+import type { AnonymityMode } from "@sprout-build/protocol";
 import { UI_MODE } from "../../shared/constants";
 import type { PlaygroundUiMode } from "../usePikaAppearance";
 import { ChannelPane } from "./ChannelPane";

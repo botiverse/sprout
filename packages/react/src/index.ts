@@ -1,9 +1,9 @@
 // Canonical Sprout V2 exports
 export * from "./view.js";
-export { initEngine, getEngine } from "@sprout/core";
-export type { EngineInfo, EngineKind, EngineOptions } from "@sprout/core";
+export { initEngine, getEngine } from "@sprout-build/core";
+export type { EngineInfo, EngineKind, EngineOptions } from "@sprout-build/core";
 export type {
   Diagnostic,
   DiagnosticCode,
   JsonValue,
-} from "@sprout/core/types";
+} from "@sprout-build/core/types";

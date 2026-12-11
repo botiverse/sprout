@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { CSSProperties, MouseEventHandler, PointerEventHandler, ReactNode } from "react";
-import { useSproutSurface } from "@sprout/react/static";
+import { useSproutSurface } from "@sprout-build/react/static";
 import { MAX_CANVAS_DRAW_OPS, applyCanvasOp } from "./canvasOps";
 import { clampNum } from "./theme";
 

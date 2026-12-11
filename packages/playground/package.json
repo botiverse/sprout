@@ -1,6 +1,6 @@
 {
-  "name": "@sprout/playground",
-  "version": "0.1.0",
+  "name": "@sprout-build/playground",
+  "version": "0.0.1",
   "private": true,
   "type": "module",
   "scripts": {
@@ -18,10 +18,10 @@
     "@botiverse/raft-ui": "0.102.2",
     "@pika-lab/icons": "0.3.1",
     "@pika-lab/react": "0.3.1",
-    "@sprout/compiler": "workspace:*",
-    "@sprout/core": "workspace:*",
-    "@sprout/protocol": "workspace:*",
-    "@sprout/react": "workspace:*",
+    "@sprout-build/compiler": "workspace:*",
+    "@sprout-build/core": "workspace:*",
+    "@sprout-build/protocol": "workspace:*",
+    "@sprout-build/react": "workspace:*",
     "echarts": "^6.1.0",
     "lucide-react": "^1.89.0",
     "mdast-util-from-markdown": "2.0.3",

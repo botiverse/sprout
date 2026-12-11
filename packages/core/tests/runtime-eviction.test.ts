@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import type { SharedOpRequest, ViewerSnapshot } from "@sprout/protocol";
+import type { SharedOpRequest, ViewerSnapshot } from "@sprout-build/protocol";
 import { SandboxPool, SproutRuntime, initEngine } from "../src/index";
 import type { V2SurfaceFrame } from "../src/index";
 import {
@@ -14,7 +14,7 @@ beforeAll(async () => {
   await initEngine();
 });
 
-describe("@sprout/core runtime: LRU pool eviction, replay safety & revision monotonicity", () => {
+describe("@sprout-build/core runtime: LRU pool eviction, replay safety & revision monotonicity", () => {
   it("evicts LRU sandboxes cleanly via SandboxPool and transparently re-hydrates + replays clicks on demand", () => {
     const pool = new SandboxPool({ maxActive: 2 });
     const evictedFrames: Array<{ id: string; frame: V2SurfaceFrame | null }> = [];

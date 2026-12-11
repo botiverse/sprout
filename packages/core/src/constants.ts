@@ -1,5 +1,5 @@
 /**
- * Shared single-source-of-truth constants for `@sprout/core` across
+ * Shared single-source-of-truth constants for `@sprout-build/core` across
  * `sandbox/`, `guest/`, `runtime/`, `sanitize/`, `modules/`, and `ax/`.
  */
 

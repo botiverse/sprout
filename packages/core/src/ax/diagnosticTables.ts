@@ -1,4 +1,4 @@
-import type { ComponentRegistryPolicy } from "@sprout/protocol";
+import type { ComponentRegistryPolicy } from "@sprout-build/protocol";
 import type { Diagnostic, DiagnosticCode } from "../types.js";
 import type { V2SurfaceFrame } from "../vnodeSanitize.js";
 

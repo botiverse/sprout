@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import type { AttentionDotType, SegmentedControlOption, SelectOption } from "@pika-lab/react";
-import type { AnonymityMode } from "@sprout/protocol";
+import type { AnonymityMode } from "@sprout-build/protocol";
 import { PROVIDER_ID, STORAGE_KEY, UI_MODE } from "../../shared/constants";
 import type { PlaygroundUiMode } from "../usePikaAppearance";
 import { ModelBrandIcon } from "./icons";

@@ -3,7 +3,7 @@
  */
 import { createElement } from "react";
 import type { ComponentType, ReactNode } from "react";
-import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout/protocol";
+import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout-build/protocol";
 import { SAFE_COMPONENT_NAME_RE } from "../constants.js";
 import { useSproutView } from "../context.js";
 import type { SproutViewContextValue } from "../context.js";

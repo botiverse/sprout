@@ -1,5 +1,5 @@
 /**
- * Browser-side Sprout V2 verification harness for `@sprout/eval-ax`.
+ * Browser-side Sprout V2 verification harness for `@sprout-build/eval-ax`.
  * Exposes `window.__verifySprout(req)` for Playwright Chromium to execute real QuickJS V2 rendering
  * via `<SproutView>`, WCAG 2.1 alpha-composited contrast checks, responsive height & overflow checks,
  * DOM interaction probes, diagnostic capture, and V2 shared-op/wake/draft checks.
@@ -7,15 +7,15 @@
 import { StrictMode, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import * as RaftUi from "@botiverse/raft-ui";
-import { extractSproutDeclaration } from "@sprout/compiler/extract";
-import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
-import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer } from "@sprout/protocol";
-import type { ActorIdentity, SharedOpRequest, SharedSnapshot } from "@sprout/protocol";
-import { createComponentRegistry } from "@sprout/react/registry";
-import { EMPTY_COMPONENT_REGISTRY } from "@sprout/react/static";
-import type { SproutComponentRegistry } from "@sprout/react/static";
-import { SproutView } from "@sprout/react/view";
-import type { SproutViewHandle } from "@sprout/react/view";
+import { extractSproutDeclaration } from "@sprout-build/compiler/extract";
+import type { Diagnostic, V2SurfaceFrame } from "@sprout-build/core";
+import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer } from "@sprout-build/protocol";
+import type { ActorIdentity, SharedOpRequest, SharedSnapshot } from "@sprout-build/protocol";
+import { createComponentRegistry } from "@sprout-build/react/registry";
+import { EMPTY_COMPONENT_REGISTRY } from "@sprout-build/react/static";
+import type { SproutComponentRegistry } from "@sprout-build/react/static";
+import { SproutView } from "@sprout-build/react/view";
+import type { SproutViewHandle } from "@sprout-build/react/view";
 import { auditLayoutAndContrast, driveInteractions, sleep } from "./harnessAudit";
 import type { ContrastIssue } from "./harnessAudit";
 import type { CommsExpectation } from "./types";

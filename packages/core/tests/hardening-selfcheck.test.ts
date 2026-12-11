@@ -13,7 +13,7 @@ import {
   textContent as textOf,
 } from "./helpers";
 
-describe("@sprout/core hardening: useShared ergonomics, SES override & selfCheckSprout", () => {
+describe("@sprout-build/core hardening: useShared ergonomics, SES override & selfCheckSprout", () => {
   beforeAll(async () => {
     await initEngine();
   });

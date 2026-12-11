@@ -4,7 +4,7 @@ import {
   ALLOWED_INPUT_TYPES,
   ALLOWED_SVG_PROPS,
   CONTROLLED_SVG_TAGS,
-} from "@sprout/protocol/vnode";
+} from "@sprout-build/protocol/vnode";
 import { SPROUT_WORKLOAD_LIMITS } from "../limits.js";
 import { DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES } from "../types.js";
 import {

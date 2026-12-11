@@ -1,11 +1,17 @@
 {
-  "name": "@sprout/react",
-  "version": "0.1.0",
-  "private": true,
+  "name": "@sprout-build/react",
+  "version": "0.0.1",
   "description": "Host-agnostic React renderer, zero-QuickJS static renderer, and component registry for Sprout.",
-  "keywords": ["sprout", "genui", "react", "renderer"],
+  "keywords": [
+    "sprout",
+    "genui",
+    "react",
+    "renderer"
+  ],
   "homepage": "https://github.com/botiverse/sprout#readme",
-  "bugs": { "url": "https://github.com/botiverse/sprout/issues" },
+  "bugs": {
+    "url": "https://github.com/botiverse/sprout/issues"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -17,22 +23,47 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" },
-    "./static": { "types": "./dist/static.d.ts", "import": "./dist/static.js", "default": "./dist/static.js" },
-    "./host-text": { "types": "./dist/hostText.d.ts", "import": "./dist/hostText.js", "default": "./dist/hostText.js" },
-    "./registry": { "types": "./dist/registry.d.ts", "import": "./dist/registry.js", "default": "./dist/registry.js" },
-    "./view": { "types": "./dist/view.d.ts", "import": "./dist/view.js", "default": "./dist/view.js" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./static": {
+      "types": "./dist/static.d.ts",
+      "import": "./dist/static.js",
+      "default": "./dist/static.js"
+    },
+    "./host-text": {
+      "types": "./dist/hostText.d.ts",
+      "import": "./dist/hostText.js",
+      "default": "./dist/hostText.js"
+    },
+    "./registry": {
+      "types": "./dist/registry.d.ts",
+      "import": "./dist/registry.js",
+      "default": "./dist/registry.js"
+    },
+    "./view": {
+      "types": "./dist/view.d.ts",
+      "import": "./dist/view.js",
+      "default": "./dist/view.js"
+    },
     "./package.json": "./package.json"
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
   "dependencies": {
-    "@sprout/core": "workspace:*",
-    "@sprout/protocol": "workspace:*"
+    "@sprout-build/core": "workspace:*",
+    "@sprout-build/protocol": "workspace:*"
   },
   "peerDependencies": {
     "react": "^19",

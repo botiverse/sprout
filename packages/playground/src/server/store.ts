@@ -5,10 +5,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { mkdir, rename, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { extractSproutDeclaration } from "@sprout/compiler/extract";
-import { extractSemanticView, formatSemanticView } from "@sprout/core/ax";
-import { createInitialSnapshot, projectSnapshotForViewer } from "@sprout/protocol";
-import type { SharedSnapshot } from "@sprout/protocol";
+import { extractSproutDeclaration } from "@sprout-build/compiler/extract";
+import { extractSemanticView, formatSemanticView } from "@sprout-build/core/ax";
+import { createInitialSnapshot, projectSnapshotForViewer } from "@sprout-build/protocol";
+import type { SharedSnapshot } from "@sprout-build/protocol";
 import { CHAT_ROLE, DESIGN_SYSTEM_ID, MESSAGE_STATUS } from "../shared/constants";
 import { extractSproutSegment, parseMessageSegments } from "../shared/parseMessage";
 import { normalizeDesignSystem } from "./providers";

@@ -11,8 +11,8 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import { formatHostToken, quoteHostToken } from "../src/hostText";
 import { SproutStaticView } from "../src/static";
 import type { SproutComponentRegistry, SproutViewHandle } from "../src/view";
@@ -39,7 +39,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: conflict & SSR regressions R13-R14", () => {
+describe("@sprout-build/react view: conflict & SSR regressions R13-R14", () => {
   it("R13 (Round-2 review + Kirby rulings): strips quote breakouts, truncates button actor names to 16 chars, keeps live conflict draft in box, avoids button-to-input misattribution, and hardens unframed/nested-form/multi-root static mounts", async () => {
     await sproutCore.initEngine();
 

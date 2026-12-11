@@ -1,7 +1,7 @@
-import { SproutRuntime, initEngine } from "@sprout/core";
-import type { Diagnostic, DiagnosticCode, V2SurfaceFrame } from "@sprout/core";
-import { formatDiagnosticsForAgent, requiresDiagnosticAction } from "@sprout/core/ax";
-import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer } from "@sprout/protocol";
+import { SproutRuntime, initEngine } from "@sprout-build/core";
+import type { Diagnostic, DiagnosticCode, V2SurfaceFrame } from "@sprout-build/core";
+import { formatDiagnosticsForAgent, requiresDiagnosticAction } from "@sprout-build/core/ax";
+import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer } from "@sprout-build/protocol";
 import type {
   ActorIdentity,
   ComponentRegistryPolicy,
@@ -9,7 +9,7 @@ import type {
   SharedOpRequest,
   SproutDeclaration,
   VNode,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type { CommsExpectation, SurfaceVerificationResult, VerifierMode } from "./types";
 
 export const EVAL_ACTOR: ActorIdentity = {

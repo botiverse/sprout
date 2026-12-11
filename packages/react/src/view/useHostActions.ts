@@ -4,8 +4,8 @@
  * irreversible stage confirmation / cancellation.
  */
 import { useCallback } from "react";
-import type { SharedOpRequest } from "@sprout/protocol";
-import type { LocalOpMeta, V2SurfaceFrame } from "@sprout/core";
+import type { SharedOpRequest } from "@sprout-build/protocol";
+import type { LocalOpMeta, V2SurfaceFrame } from "@sprout-build/core";
 import type { HostConflictNotice } from "../staticTypes.js";
 import { isStageConfirmStillValid } from "./snapshotHelpers.js";
 import type {

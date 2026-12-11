@@ -1,4 +1,4 @@
-import { sourcePositionOf } from "@sprout/compiler";
+import { sourcePositionOf } from "@sprout-build/compiler";
 import { classifyDomApiError } from "../modules.js";
 import { createSandbox } from "../sandbox.js";
 import type { RawGuestFrame, Sandbox } from "../sandbox.js";

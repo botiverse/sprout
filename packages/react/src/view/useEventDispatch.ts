@@ -4,9 +4,9 @@
  */
 import { useCallback } from "react";
 import type { MouseEvent } from "react";
-import { isSafeHttpUrl } from "@sprout/protocol/vnode";
-import type { SharedOpRequest, StaticTreeSnapshot } from "@sprout/protocol";
-import type { SproutRuntime, V2SurfaceFrame } from "@sprout/core";
+import { isSafeHttpUrl } from "@sprout-build/protocol/vnode";
+import type { SharedOpRequest, StaticTreeSnapshot } from "@sprout-build/protocol";
+import type { SproutRuntime, V2SurfaceFrame } from "@sprout-build/core";
 import {
   MAX_PRE_ACTIVATION_QUEUE,
   PASSIVE_HOVER_EVENTS,

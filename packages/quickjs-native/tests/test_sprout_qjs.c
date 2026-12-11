@@ -1,5 +1,5 @@
 /*
- * Native C99 Unit & Security Fault Tests for @sprout/quickjs-native.
+ * Native C99 Unit & Security Fault Tests for @sprout-build/quickjs-native.
  * Compiled with -std=c99 -Wall -Wextra -Werror and run directly on host CI.
  */
 #include "sprout_qjs.h"
@@ -219,6 +219,6 @@ int main(void) {
     test_lru_pool_pinning_and_memory_trim();
     test_getter_free_error_clamping();
     assert(g_destroy_count >= 6);
-    printf("PASS: @sprout/quickjs-native C99 suite (4/4 test groups, %d isolated runtimes cleanly freed)\n", g_destroy_count);
+    printf("PASS: @sprout-build/quickjs-native C99 suite (4/4 test groups, %d isolated runtimes cleanly freed)\n", g_destroy_count);
     return 0;
 }

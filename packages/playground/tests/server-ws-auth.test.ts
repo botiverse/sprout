@@ -3,14 +3,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
-import type { SharedSnapshot } from "@sprout/protocol";
+import type { SharedSnapshot } from "@sprout-build/protocol";
 import { ScriptedProvider } from "../src/server/providers";
 import type { ModelProvider, TurnContext } from "../src/server/providers";
 import { createPlaygroundServer, projectHistoryForAgent } from "../src/server/server";
 import type { ChatThread } from "../src/server/server";
 import { extractSproutSegment, parseMessageSegments } from "../src/shared/parseMessage";
 
-describe("@sprout/playground server (V2)", () => {
+describe("@sprout-build/playground server (V2)", () => {
   it("supports creating, renaming, switching DS, authoritative V2 shared ops + wake, isolating chats, and deleting", async () => {
     const server = createPlaygroundServer({
       provider: new ScriptedProvider(0, 64),
@@ -108,7 +108,7 @@ describe("@sprout/playground server (V2)", () => {
       expect(closeRes.snapshot?.seq).toBe(2);
       expect(closeRes.wakeMessage?.id).toBeDefined();
 
-      // Voting after stage lock is rejected by @sprout/protocol reducer.
+      // Voting after stage lock is rejected by @sprout-build/protocol reducer.
       const lockedVote = (await fetch(`${url}/api/chats/${pikaChat.id}/surfaces/${surfaceId}/op`, {
         method: "POST",
         headers,

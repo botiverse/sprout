@@ -8,7 +8,7 @@
  */
 
 /* oxlint-disable typescript/no-explicit-any -- Guest runtime bridges untrusted dynamic JS values inside QuickJS. */
-import { MAX_SNAPSHOT_BYTES } from "@sprout/protocol";
+import { MAX_SNAPSHOT_BYTES } from "@sprout-build/protocol";
 import { GUEST_ENTRY } from "../constants.js";
 import { createEventHelpers } from "./events.js";
 import { createHooksModule } from "./hooks.js";

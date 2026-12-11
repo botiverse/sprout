@@ -1,5 +1,5 @@
-import type { V2SurfaceFrame } from "@sprout/core";
-import type { VNode } from "@sprout/protocol";
+import type { V2SurfaceFrame } from "@sprout-build/core";
+import type { VNode } from "@sprout-build/protocol";
 import { buildVariantContract } from "../stats";
 import type { AblationVariant, SuiteCRealSample, SuiteCSeedCase, SuiteDCase } from "../types";
 

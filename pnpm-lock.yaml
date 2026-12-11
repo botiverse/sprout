@@ -193,16 +193,16 @@ importers:
       '@botiverse/raft-ui':
         specifier: 0.102.2
         version: 0.102.2(@types/react@19.3.0)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@sprout/compiler':
+      '@sprout-build/compiler':
         specifier: workspace:*
         version: link:../../packages/compiler
-      '@sprout/core':
+      '@sprout-build/core':
         specifier: workspace:*
         version: link:../../packages/core
-      '@sprout/protocol':
+      '@sprout-build/protocol':
         specifier: workspace:*
         version: link:../../packages/protocol
-      '@sprout/react':
+      '@sprout-build/react':
         specifier: workspace:*
         version: link:../../packages/react
     devDependencies:
@@ -233,7 +233,7 @@ importers:
 
   packages/compiler:
     dependencies:
-      '@sprout/protocol':
+      '@sprout-build/protocol':
         specifier: workspace:*
         version: link:../protocol
     devDependencies:
@@ -252,10 +252,10 @@ importers:
       '@jitl/quickjs-wasmfile-release-sync':
         specifier: 0.32.0
         version: 0.32.0
-      '@sprout/compiler':
+      '@sprout-build/compiler':
         specifier: workspace:*
         version: link:../compiler
-      '@sprout/protocol':
+      '@sprout-build/protocol':
         specifier: workspace:*
         version: link:../protocol
       quickjs-emscripten-core:
@@ -277,7 +277,7 @@ importers:
 
   packages/mobile-shell:
     dependencies:
-      '@sprout/protocol':
+      '@sprout-build/protocol':
         specifier: workspace:*
         version: link:../protocol
     devDependencies:
@@ -314,16 +314,16 @@ importers:
       '@pika-lab/react':
         specifier: 0.3.1
         version: 0.3.1(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@sprout/compiler':
+      '@sprout-build/compiler':
         specifier: workspace:*
         version: link:../compiler
-      '@sprout/core':
+      '@sprout-build/core':
         specifier: workspace:*
         version: link:../core
-      '@sprout/protocol':
+      '@sprout-build/protocol':
         specifier: workspace:*
         version: link:../protocol
-      '@sprout/react':
+      '@sprout-build/react':
         specifier: workspace:*
         version: link:../react
       echarts:
@@ -407,10 +407,10 @@ importers:
 
   packages/react:
     dependencies:
-      '@sprout/core':
+      '@sprout-build/core':
         specifier: workspace:*
         version: link:../core
-      '@sprout/protocol':
+      '@sprout-build/protocol':
         specifier: workspace:*
         version: link:../protocol
     devDependencies:

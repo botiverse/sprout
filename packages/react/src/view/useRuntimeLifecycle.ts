@@ -4,8 +4,8 @@
  */
 import { useEffect, useRef } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
-import type { ActorIdentity, ComponentRegistryPolicy, StaticTreeSnapshot } from "@sprout/protocol";
-import type { SandboxPool, SproutRuntime, V2SurfaceFrame } from "@sprout/core";
+import type { ActorIdentity, ComponentRegistryPolicy, StaticTreeSnapshot } from "@sprout-build/protocol";
+import type { SandboxPool, SproutRuntime, V2SurfaceFrame } from "@sprout-build/core";
 import { setEngineBooting } from "../context.js";
 import { buildRuntimeCallbacks } from "./buildRuntimeCallbacks.js";
 import { detectSnapshotScopePrefix } from "./snapshotHelpers.js";

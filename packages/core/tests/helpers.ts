@@ -3,7 +3,7 @@ import type {
   ComponentRegistryPolicy,
   VElement as ProtocolVElement,
   VNode as ProtocolVNode,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 
 export const TEST_COMPONENTS: ComponentRegistryPolicy = {
   Card: {},

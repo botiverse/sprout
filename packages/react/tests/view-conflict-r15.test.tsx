@@ -11,8 +11,8 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import { SproutStaticView } from "../src/static";
 import type { SproutComponentRegistry, SproutViewHandle } from "../src/view";
 import { SproutView } from "../src/view";
@@ -38,7 +38,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: conflict probe & SSR regressions R15", () => {
+describe("@sprout-build/react view: conflict probe & SSR regressions R15", () => {
   it("R15 (Round-4 review + Kirby r4 UI): Use-mine re-runs input handler (never writes unaccepted drafts, hides Use mine with Kirby copy), unseeded SSR strips id/name/for/url(#...)/use cleanly", async () => {
     await sproutCore.initEngine();
 

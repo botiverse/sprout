@@ -1,7 +1,7 @@
 /**
- * @sprout/compiler V2: tolerant incremental TSX streaming compiler (vendored Sucrase 3.35.1
+ * @sprout-build/compiler V2: tolerant incremental TSX streaming compiler (vendored Sucrase 3.35.1
  * parser fork with deterministic counting-only compile budgets) and zero-exec static
- * file-header declaration extractor (`@sprout/compiler/extract`).
+ * file-header declaration extractor (`@sprout-build/compiler/extract`).
  */
 export { compileSprout } from "./compile.js";
 export type { CompileSproutResult } from "./compile.js";

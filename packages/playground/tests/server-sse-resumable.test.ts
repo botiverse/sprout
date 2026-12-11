@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { SseLineParser, decodeSseSproutEvent } from "@sprout/protocol/stream";
-import type { SproutStreamEvent } from "@sprout/protocol/stream";
+import { SseLineParser, decodeSseSproutEvent } from "@sprout-build/protocol/stream";
+import type { SproutStreamEvent } from "@sprout-build/protocol/stream";
 import type { ModelProvider } from "../src/server/providers";
 import { createPlaygroundServer } from "../src/server/server";
 import type { ChatThread } from "../src/server/server";
@@ -19,7 +19,7 @@ function decodeAllSse(text: string): SproutStreamEvent[] {
   return out;
 }
 
-describe("@sprout/playground resumable HTTP SSE + typed parts", () => {
+describe("@sprout-build/playground resumable HTTP SSE + typed parts", () => {
   it("supports mid-stream Last-Event-ID cursor resumption with zero lost or duplicated deltas, typed sprout separation, and mid-stream stop", async () => {
     let releasePhase2!: () => void;
     let phase1Ready!: () => void;

@@ -20,7 +20,7 @@ const isValidJs = (code: string): boolean => {
   }
 };
 
-describe("@sprout/compiler V2", () => {
+describe("@sprout-build/compiler V2", () => {
   it("compiles TSX to __h / __F avoiding h shadowing and maps error positions back to source", () => {
     const source = [
       'export const shared = { count: { kind: "counter", min: 0, max: 5, write: "channelMembers" } };',

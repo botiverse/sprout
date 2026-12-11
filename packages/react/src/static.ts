@@ -1,7 +1,7 @@
 /**
- * Zero-QuickJS subpath entry (`@sprout/react/static`, budget <= 7.8 KB brotli / 8.8 KB gzip).
+ * Zero-QuickJS subpath entry (`@sprout-build/react/static`, budget <= 7.8 KB brotli / 8.8 KB gzip).
  * Renders cached/stored V2 `StaticTreeSnapshot` and `V2SurfaceFrame` trees with ZERO
- * dependency on QuickJS WASM, `@sprout/core`, or `@sprout/compiler`.
+ * dependency on QuickJS WASM, `@sprout-build/core`, or `@sprout-build/compiler`.
  */
 export { SproutStaticView } from "./SproutStaticView.js";
 export type { SlowCardEvent, SproutStaticViewProps, StaticRenderableFrame } from "./SproutStaticView.js";

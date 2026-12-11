@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "@pika-lab/react";
-import { StreamCompiler, compileSprout } from "@sprout/compiler";
-import { extractSproutDeclaration } from "@sprout/compiler/extract";
-import type { Diagnostic, V2SurfaceFrame } from "@sprout/core";
-import { extractSemanticView, formatDiagnosticsForAgent, formatSemanticView } from "@sprout/core/ax";
+import { StreamCompiler, compileSprout } from "@sprout-build/compiler";
+import { extractSproutDeclaration } from "@sprout-build/compiler/extract";
+import type { Diagnostic, V2SurfaceFrame } from "@sprout-build/core";
+import { extractSemanticView, formatDiagnosticsForAgent, formatSemanticView } from "@sprout-build/core/ax";
 import {
   applySharedOp,
   createInitialSnapshot,
   projectSnapshotForViewer,
   renderPlainTextFallback,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 import type {
   ActorIdentity,
   AnonymityMode,
@@ -17,9 +17,9 @@ import type {
   SharedSnapshot,
   SproutOpRejectCode,
   StaticTreeSnapshot,
-} from "@sprout/protocol";
-import { createSproutSecretVault } from "@sprout/react/registry";
-import type { SealedSecretEnvelope, SproutViewHandle } from "@sprout/react/view";
+} from "@sprout-build/protocol";
+import { createSproutSecretVault } from "@sprout-build/react/registry";
+import type { SealedSecretEnvelope, SproutViewHandle } from "@sprout-build/react/view";
 import { HOST_ACTION_ID } from "../../shared/constants";
 import type { SubmitOpResponse } from "../chat/usePlaygroundClient";
 import type { DesignSystemId } from "../hostRegistries";

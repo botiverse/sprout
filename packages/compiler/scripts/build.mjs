@@ -20,7 +20,7 @@ await build({
   format: "esm",
   target: "es2022",
   platform: "neutral",
-  external: ["@sprout/protocol"],
+  external: ["@sprout-build/protocol"],
   outdir: distDir,
   logLevel: "warning",
 });

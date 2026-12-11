@@ -8,10 +8,10 @@ rmSync(join(root, "dist"), { recursive: true, force: true });
 const reactExternal = ["react", "react-dom", "react/jsx-runtime"];
 const fullExternal = [
   ...reactExternal,
-  "@sprout/core",
-  "@sprout/core/types",
-  "@sprout/protocol",
-  "@sprout/protocol/vnode",
+  "@sprout-build/core",
+  "@sprout-build/core/types",
+  "@sprout-build/protocol",
+  "@sprout-build/protocol/vnode",
 ];
 
 await Promise.all([
@@ -27,7 +27,7 @@ await Promise.all([
     outfile: join(root, "dist/index.js"),
     logLevel: "warning",
   }),
-  // V2 lazy-hydrating view entry: dynamically imports `@sprout/core` only on hydration.
+  // V2 lazy-hydrating view entry: dynamically imports `@sprout-build/core` only on hydration.
   build({
     entryPoints: [join(root, "src/view.ts")],
     bundle: true,
@@ -35,12 +35,12 @@ await Promise.all([
     target: "es2022",
     platform: "neutral",
     jsx: "automatic",
-    external: [...reactExternal, "@sprout/core", "@sprout/protocol", "@sprout/protocol/vnode"],
+    external: [...reactExternal, "@sprout-build/core", "@sprout-build/protocol", "@sprout-build/protocol/vnode"],
     outfile: join(root, "dist/view.js"),
     logLevel: "warning",
   }),
-  // Zero-QuickJS V2 static subpath (`@sprout/react/static`, budget <= 7.8 KB br / 8.8 KB gz):
-  // MUST NEVER import `@sprout/core` or `@sprout/compiler`.
+  // Zero-QuickJS V2 static subpath (`@sprout-build/react/static`, budget <= 7.8 KB br / 8.8 KB gz):
+  // MUST NEVER import `@sprout-build/core` or `@sprout-build/compiler`.
   build({
     entryPoints: [join(root, "src/static.ts")],
     bundle: true,
@@ -50,11 +50,11 @@ await Promise.all([
     target: "es2022",
     platform: "neutral",
     jsx: "automatic",
-    external: [...reactExternal, "@sprout/protocol/vnode"],
+    external: [...reactExternal, "@sprout-build/protocol/vnode"],
     outfile: join(root, "dist/static.js"),
     logLevel: "warning",
   }),
-  // Zero-QuickJS shared host text sanitizer & confirm-label rules (`@sprout/react/host-text`)
+  // Zero-QuickJS shared host text sanitizer & confirm-label rules (`@sprout-build/react/host-text`)
   build({
     entryPoints: [join(root, "src/hostText.ts")],
     bundle: true,
@@ -65,7 +65,7 @@ await Promise.all([
     outfile: join(root, "dist/hostText.js"),
     logLevel: "warning",
   }),
-  // Zero-QuickJS thin-passthrough component registry, portal bridge & `<HostSecretInput>` (`@sprout/react/registry`)
+  // Zero-QuickJS thin-passthrough component registry, portal bridge & `<HostSecretInput>` (`@sprout-build/react/registry`)
   build({
     entryPoints: [join(root, "src/registry.tsx")],
     bundle: true,
@@ -73,7 +73,7 @@ await Promise.all([
     target: "es2022",
     platform: "neutral",
     jsx: "automatic",
-    external: [...reactExternal, "@sprout/protocol", "@sprout/protocol/vnode"],
+    external: [...reactExternal, "@sprout-build/protocol", "@sprout-build/protocol/vnode"],
     outfile: join(root, "dist/registry.js"),
     logLevel: "warning",
   }),

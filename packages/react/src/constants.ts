@@ -1,5 +1,5 @@
 /**
- * Shared constants, validation regexes, and pure defensive object guards for `@sprout/react`.
+ * Shared constants, validation regexes, and pure defensive object guards for `@sprout-build/react`.
  */
 
 import type { SproutLocale } from "./staticTypes.js";

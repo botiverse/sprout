@@ -1,6 +1,6 @@
 /**
  * Core data types and constants for Sprout (zero QuickJS dependencies).
- * Shared by @sprout/core, @sprout/react, and host catalogs.
+ * Shared by @sprout-build/core, @sprout-build/react, and host catalogs.
  */
 
 export type JsonValue =

@@ -6,7 +6,7 @@ package build.raft.sprout.webview
  * Security breakthrough on iOS 14+:
  * - `defaultWebpagePreferences.allowsContentJavaScript = false` completely disables JS in
  *   `WKContentWorld.pageWorld` (zero untrusted page-world execution under any parser bug).
- * - The signed offline `@sprout/mobile-shell` bundle runs strictly in
+ * - The signed offline `@sprout-build/mobile-shell` bundle runs strictly in
  *   `WKContentWorld.defaultClientWorld` via `WKUserScript` + `WKScriptMessageHandlerWithReply`.
  * - A compiled `WKContentRuleList` blocks all network loads (`.*`) except `^sprout-local://app/`.
  */

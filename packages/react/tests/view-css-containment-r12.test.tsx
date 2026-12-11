@@ -10,8 +10,8 @@ import {
   vi,
 } from "vitest";
 
-import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout/protocol";
-import * as sproutCore from "@sprout/core";
+import type { SharedOpRequest, StaticTreeSnapshot, ViewerSnapshot } from "@sprout-build/protocol";
+import * as sproutCore from "@sprout-build/core";
 import { sanitizeHostDisplayText } from "../src/hostText";
 import { SproutStaticView } from "../src/static";
 import type { SproutViewHandle } from "../src/view";
@@ -38,7 +38,7 @@ afterEach(() => {
   mountNode = null;
 });
 
-describe("@sprout/react view: CSS/SVG containment & IME regressions R12", () => {
+describe("@sprout-build/react view: CSS/SVG containment & IME regressions R12", () => {
   it("R12 (Phase 1D HTML/CSS/SVG + containment + #132 notes): scopes per-mount CSS/IDs, isolates host rows outside [data-sprout-content], guards HTML IME inputs, preserves Arabic scx joiners, and reports settleConfirm runtime errors", async () => {
     const TINY_PNG =
       "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";

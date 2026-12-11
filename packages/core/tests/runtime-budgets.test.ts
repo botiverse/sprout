@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer } from "@sprout/protocol";
-import type { SharedOpRequest, ViewerSnapshot } from "@sprout/protocol";
+import { applySharedOp, createInitialSnapshot, projectSnapshotForViewer } from "@sprout-build/protocol";
+import type { SharedOpRequest, ViewerSnapshot } from "@sprout-build/protocol";
 import { SandboxPool, SproutRuntime, initEngine } from "../src/index";
 import {
   AUTHOR_ACTOR,
@@ -14,7 +14,7 @@ beforeAll(async () => {
   await initEngine();
 });
 
-describe("@sprout/core runtime: callback isolation, scoped rollback & per-phase CPU budgets", () => {
+describe("@sprout-build/core runtime: callback isolation, scoped rollback & per-phase CPU budgets", () => {
   it("Round 3 #3 & Small #1: isolates throwing host callbacks per callback and stops flushing after dispose()", () => {
     // #3: Throwing on 1st of 3 `onSharedOp` callbacks must NOT throw out of `dispatch()` or drop remaining ops/openLink
     const wire: string[] = [];

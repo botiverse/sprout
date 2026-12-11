@@ -15,9 +15,9 @@
  * 5. Keyed child reconciliation preserves `<input>`/`<textarea>` focus, IME composition, and
  *    CSS transitions across 30-60 Hz streaming updates and optimistic clicks.
  */
-import { MAX_VNODE_COUNT, MAX_VNODE_DEPTH } from "@sprout/protocol";
-import type { VElement, VNode } from "@sprout/protocol";
-import { ALLOWED_HTML_TAGS, CONTROLLED_SVG_TAGS } from "@sprout/protocol/vnode";
+import { MAX_VNODE_COUNT, MAX_VNODE_DEPTH } from "@sprout-build/protocol";
+import type { VElement, VNode } from "@sprout-build/protocol";
+import { ALLOWED_HTML_TAGS, CONTROLLED_SVG_TAGS } from "@sprout-build/protocol/vnode";
 import type { MobileInputGuard } from "./inputGuard.js";
 import type { PopoverTriggerMeta, SecretTriggerMeta } from "./overlay.js";
 import { applySanitizedInlineStyle } from "./style.js";

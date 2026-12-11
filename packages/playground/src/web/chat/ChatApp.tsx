@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import { ConfigProvider, Modal, SegmentedControl, Split, SplitHandle, SplitPanel, Toaster, toast } from "@pika-lab/react";
-import type { AnonymityMode } from "@sprout/protocol";
+import type { AnonymityMode } from "@sprout-build/protocol";
 import { CHAT_ROLE, DESIGN_SYSTEM_ID, MESSAGE_STATUS, STORAGE_KEY, UI_MODE } from "../../shared/constants";
 import { parseMessageSegments } from "../../shared/parseMessage";
 import { DebugInspector } from "../debug/DebugInspector";

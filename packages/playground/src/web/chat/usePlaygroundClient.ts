@@ -1,5 +1,5 @@
 /**
- * Live multi-chat client hook for @sprout/playground (Sprout V2).
+ * Live multi-chat client hook for @sprout-build/playground (Sprout V2).
  * Manages initial /api/state hydration, WebSocket keepalive watchdog + reconnect,
  * foreground/online ping probes, streaming fallback polling, chat CRUD mutations,
  * and authoritative V2 `SharedOpRequest` submission + broadcast snapshot reconciliation.
@@ -11,8 +11,8 @@ import type {
   SharedOpRequest,
   SharedSnapshot,
   SproutOpRejectCode,
-} from "@sprout/protocol";
-import type { SproutStreamPart } from "@sprout/protocol/stream";
+} from "@sprout-build/protocol";
+import type { SproutStreamPart } from "@sprout-build/protocol/stream";
 import { API_ROUTE, CHAT_ROLE, WS_FRAME_TYPE, WS_PROTOCOL, messageStreamRoute } from "../../shared/constants";
 import type { DeliveryMode } from "../../shared/constants";
 import {

@@ -1,5 +1,5 @@
 /**
- * Zero-QuickJS type contracts for `@sprout/react/static` and `@sprout/react/view`.
+ * Zero-QuickJS type contracts for `@sprout-build/react/static` and `@sprout-build/react/view`.
  */
 import type { ComponentType, ReactNode } from "react";
 import type {
@@ -8,7 +8,7 @@ import type {
   SharedOpRequest,
   SproutOpRejectCode,
   ViewerSnapshot,
-} from "@sprout/protocol";
+} from "@sprout-build/protocol";
 
 export type SproutLocale = "en" | "zh";
 

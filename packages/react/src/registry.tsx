@@ -1,6 +1,6 @@
 /**
  * Thin-passthrough component registration, portal theme/motion bridge, and trusted-native
- * `<HostSecretInput>` slot for `@sprout/react/registry` (zero QuickJS imports).
+ * `<HostSecretInput>` slot for `@sprout-build/react/registry` (zero QuickJS imports).
  */
 export type { RegistryComponentMetadata, SproutComponentRegistry } from "./staticTypes.js";
 export { SproutPortalContent } from "./registry/portal.js";

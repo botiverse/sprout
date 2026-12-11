@@ -1,4 +1,4 @@
-import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout/protocol";
+import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout-build/protocol";
 import { formatWorkloadLimitsTable } from "../limits.js";
 import { singleLine } from "./diagnosticTables.js";
 

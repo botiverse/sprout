@@ -2,7 +2,7 @@
  * Unforgeable host transparency lines and header stage badge derivation from
  * statically extracted `SproutDeclaration` + authoritative `ViewerSnapshot`.
  */
-import type { AnonymityMode, SproutDeclaration, ViewerSnapshot } from "@sprout/protocol";
+import type { AnonymityMode, SproutDeclaration, ViewerSnapshot } from "@sprout-build/protocol";
 import { isPlainRecord, readOwnData, safeIsArray } from "../constants.js";
 import {
   MAX_HOST_NAME_CHARS,

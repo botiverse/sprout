@@ -7,7 +7,7 @@ import androidx.compose.ui.unit.dp
 
 /**
  * Exact 12 WCAG-AA theme tokens aligned 1:1 with Web `SproutFrame.tsx`,
- * `@sprout/mobile-shell` `style.ts`, and iOS `SproutTheme.swift`.
+ * `@sprout-build/mobile-shell` `style.ts`, and iOS `SproutTheme.swift`.
  * Zero QuickJS reruns on dark/light switch!
  */
 data class SproutThemeTokens(

@@ -1,16 +1,16 @@
 /**
- * Thin-passthrough host configuration for `@sprout/playground` (zero React, zero QuickJS).
+ * Thin-passthrough host configuration for `@sprout-build/playground` (zero React, zero QuickJS).
  *
  * Per `note.md` §3 & §9:
  * - Zero hand-written prop enum whitelists or bespoke wrapper dialects.
  * - Real UI library components (`@pika-lab/react`, `@botiverse/raft-ui`) and host visual
  *   components (`<ECharts>`, `<Canvas>`, `<Mermaid>`) are registered directly with
- *   `@sprout/protocol`'s component-agnostic security boundary.
+ *   `@sprout-build/protocol`'s component-agnostic security boundary.
  * - Single source of truth shared by browser `<SproutView>`, server `selfCheckSprout()`,
  *   Multi-CDN `ModulePolicy`, and Reverse `HostManifest`.
  */
-import type { HostManifest, ModulePolicy, ModuleProvider } from "@sprout/core";
-import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout/protocol";
+import type { HostManifest, ModulePolicy, ModuleProvider } from "@sprout-build/core";
+import type { ComponentRegistryPolicy, HostComponentRules } from "@sprout-build/protocol";
 
 export type DesignSystemId = "raft-ui" | "pika" | "open";
 
@@ -195,7 +195,7 @@ export function getPlaygroundModulePolicy(ds: DesignSystemId): ModulePolicy {
 const HOST_MANIFEST_CACHE = new Map<DesignSystemId, HostManifest>();
 
 /**
- * Canonical Reverse Host Manifest for `@sprout/playground` (note.md §4):
+ * Canonical Reverse Host Manifest for `@sprout-build/playground` (note.md §4):
  * declares all host actions, registered real UI + visual components, and Multi-CDN import support.
  */
 export function getPlaygroundHostManifest(ds: DesignSystemId): HostManifest {

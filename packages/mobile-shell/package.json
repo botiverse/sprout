@@ -1,11 +1,19 @@
 {
-  "name": "@sprout/mobile-shell",
-  "version": "0.1.0",
-  "private": true,
+  "name": "@sprout-build/mobile-shell",
+  "version": "0.0.1",
   "description": "Sandboxed offline WebView rendering shell for Sprout on Android WebView and iOS WKWebView.",
-  "keywords": ["sprout", "genui", "webview", "mobile", "android", "ios"],
+  "keywords": [
+    "sprout",
+    "genui",
+    "webview",
+    "mobile",
+    "android",
+    "ios"
+  ],
   "homepage": "https://github.com/botiverse/sprout#readme",
-  "bugs": { "url": "https://github.com/botiverse/sprout/issues" },
+  "bugs": {
+    "url": "https://github.com/botiverse/sprout/issues"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -17,20 +25,29 @@
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js", "default": "./dist/index.js" },
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
     "./sprout-shell.js": "./dist/sprout-shell.js",
     "./sprout-shell.html": "./dist/sprout-shell.html",
     "./manifest.json": "./dist/manifest.json",
     "./package.json": "./package.json"
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
     "typecheck": "tsrs --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
   "dependencies": {
-    "@sprout/protocol": "workspace:*"
+    "@sprout-build/protocol": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^24",

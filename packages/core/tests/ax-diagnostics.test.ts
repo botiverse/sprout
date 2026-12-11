@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import type { ActorIdentity, ComponentRegistryPolicy } from "@sprout/protocol";
+import type { ActorIdentity, ComponentRegistryPolicy } from "@sprout-build/protocol";
 import {
   CONTRACT_B0,
   CONTRACT_B1,
@@ -32,7 +32,7 @@ beforeAll(async () => {
   await initEngine();
 });
 
-describe("@sprout/core/ax: buildAuthoringContract", () => {
+describe("@sprout-build/core/ax: buildAuthoringContract", () => {
   it("keeps base contract (B0+B1+B2+B3) under 650 estimated tokens and supports modular ablations", () => {
     const base = buildAuthoringContract();
     const m = measureContract(base);
@@ -89,7 +89,7 @@ describe("@sprout/core/ax: buildAuthoringContract", () => {
   });
 });
 
-describe("@sprout/core/ax: formatDiagnosticsForAgent", () => {
+describe("@sprout-build/core/ax: formatDiagnosticsForAgent", () => {
   it("returns empty string when there are no errors or diagnostics", () => {
     expect(formatDiagnosticsForAgent({ diagnostics: [] })).toBe("");
   });

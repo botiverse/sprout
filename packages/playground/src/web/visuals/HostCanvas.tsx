@@ -16,6 +16,7 @@ export interface HostCanvasProps {
   readonly onPointerDown?: PointerEventHandler<HTMLCanvasElement>;
   readonly onPointerMove?: PointerEventHandler<HTMLCanvasElement>;
   readonly onPointerUp?: PointerEventHandler<HTMLCanvasElement>;
+  readonly onPointerCancel?: PointerEventHandler<HTMLCanvasElement>;
   readonly onPointerLeave?: PointerEventHandler<HTMLCanvasElement>;
   readonly onClick?: MouseEventHandler<HTMLCanvasElement>;
 }
@@ -32,6 +33,7 @@ export function HostCanvas({
   onPointerDown,
   onPointerMove,
   onPointerUp,
+  onPointerCancel,
   onPointerLeave,
   onClick,
 }: HostCanvasProps): ReactNode {
@@ -93,6 +95,47 @@ export function HostCanvas({
     ctx.restore();
   }, [safeW, safeH, background, trailAlpha, draw]);
 
+  const handlePointerDown: PointerEventHandler<HTMLCanvasElement> | undefined =
+    readOnly || !onPointerDown
+      ? undefined
+      : (e) => {
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // Ignore synthetic or unsupported pointer capture.
+          }
+          onPointerDown(e);
+        };
+
+  const handlePointerUp: PointerEventHandler<HTMLCanvasElement> | undefined =
+    readOnly || !onPointerUp
+      ? undefined
+      : (e) => {
+          try {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // Ignore synthetic or unsupported pointer release.
+          }
+          onPointerUp(e);
+        };
+
+  const handlePointerCancel: PointerEventHandler<HTMLCanvasElement> | undefined =
+    readOnly || (!onPointerCancel && !onPointerUp)
+      ? undefined
+      : (e) => {
+          try {
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          } catch {
+            // Ignore synthetic or unsupported pointer release.
+          }
+          if (onPointerCancel) onPointerCancel(e);
+          else onPointerUp?.(e);
+        };
+
   return (
     <canvas
       ref={canvasRef}
@@ -101,9 +144,10 @@ export function HostCanvas({
       data-draw-count={opsCount}
       role="img"
       aria-label={ariaLabel ?? "Interactive canvas"}
-      onPointerDown={readOnly ? undefined : onPointerDown}
+      onPointerDown={handlePointerDown}
       onPointerMove={readOnly ? undefined : onPointerMove}
-      onPointerUp={readOnly ? undefined : onPointerUp}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
       onPointerLeave={readOnly ? undefined : onPointerLeave}
       onClick={readOnly ? undefined : onClick}
       style={{

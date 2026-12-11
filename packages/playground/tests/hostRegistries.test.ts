@@ -116,6 +116,7 @@ describe("@sprout-build/playground thin-passthrough host component registries", 
                 <ECharts option={{ xAxis: { type: "category", data: ["A"] }, yAxis: { type: "value" }, series: [{ type: "bar", data: [10] }] }} height={240} />
                 <Canvas width={320} height={180} background="#0f172a" draw={[{ op: "circle", x: 50, y: 50, r: 20, fill: "#38bdf8" }]} />
                 <Mermaid code="flowchart LR\\nA-->B" />
+                <Grid cols={4} gap={8}><span>1</span><span>2</span><span>3</span><span>4</span></Grid>
                 <Flex align="center"><Slider value={40} min={0} max={100} /></Flex>
                 <form>
                   <Button type="default" onClick={() => {}}>Action</Button>
@@ -145,6 +146,7 @@ describe("@sprout-build/playground thin-passthrough host component registries", 
       expect(html).toContain('data-sprout-echarts="true"');
       expect(html).toContain('data-sprout-canvas="true"');
       expect(html).toContain('data-sprout-mermaid="true"');
+      expect(html).toContain('data-sprout-grid-cols="4"');
       expect(html).toContain("min-width:96px");
       expect(html).toContain("p-scroll-area");
       const buttons = html.match(/<button[\s\S]*?<\/button>/g) ?? [];
@@ -527,6 +529,7 @@ describe("@sprout-build/playground thin-passthrough host component registries", 
     expect(out.backgroundColor).toBe("transparent");
     const rootTip = out.tooltip as Record<string, unknown>;
     expect(rootTip.renderMode).toBe("richText");
+    expect(rootTip.confine).toBe(true);
     expect(rootTip.trigger).toBe("axis");
     expect("extraCssText" in rootTip).toBe(false);
     expect("appendToBody" in rootTip).toBe(false);
@@ -534,6 +537,7 @@ describe("@sprout-build/playground thin-passthrough host component registries", 
     expect("className" in rootTip).toBe(false);
     const seriesTip = ((out.series as Record<string, unknown>[])[0]!.tooltip) as Record<string, unknown>;
     expect(seriesTip.renderMode).toBe("richText");
+    expect(seriesTip.confine).toBe(true);
     expect("extraCssText" in seriesTip).toBe(false);
   });
 });

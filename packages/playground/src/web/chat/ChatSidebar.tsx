@@ -299,7 +299,29 @@ export function MobileNavDrawer({
 }: MobileNavDrawerProps): ReactNode {
   return (
     <Drawer show={open} onUpdateShow={onUpdateOpen} placement="left" width={300}>
-      <DrawerContent title="Sprout Playground" closable onClose={() => onUpdateOpen(false)}>
+      <DrawerContent
+        title="Sprout Playground"
+        closable
+        onClose={() => onUpdateOpen(false)}
+        footer={
+          <div className="chat-drawer-foot">
+            <ThemeAppearanceBar
+              themeName={themeName}
+              themeMode={themeMode}
+              onSelectTheme={onSelectTheme}
+              onToggleMode={onToggleThemeMode}
+            />
+            {connLink !== "live" ? (
+              <div className="chat-foot-meta">
+                <div className="chat-status" data-link={connLink}>
+                  <AttentionDot type={statusLine.dot} size="small" />
+                  <span className="chat-status-text">{statusLine.text}</span>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        }
+      >
         <div className="chat-drawer-stack" data-testid="mobile-drawer">
           <Button
             attrType="button"
@@ -346,33 +368,14 @@ export function MobileNavDrawer({
 
           <div className="chat-mobile-section chat-mobile-chats-wrap">
             <div className="chat-mobile-label">Conversations ({chats.length})</div>
-            <ScrollArea className="chat-mobile-chats" size="small" orientation="vertical">
-              <ChatList
-                chats={chats}
-                activeChatId={activeChatId}
-                authenticated={authenticated}
-                inDrawer
-                onSelectChat={onSelectChat}
-                onDeleteChat={onDeleteChat}
-              />
-            </ScrollArea>
-          </div>
-
-          <div className="chat-drawer-foot">
-            <ThemeAppearanceBar
-              themeName={themeName}
-              themeMode={themeMode}
-              onSelectTheme={onSelectTheme}
-              onToggleMode={onToggleThemeMode}
+            <ChatList
+              chats={chats}
+              activeChatId={activeChatId}
+              authenticated={authenticated}
+              inDrawer
+              onSelectChat={onSelectChat}
+              onDeleteChat={onDeleteChat}
             />
-            {connLink !== "live" ? (
-              <div className="chat-foot-meta">
-                <div className="chat-status" data-link={connLink}>
-                  <AttentionDot type={statusLine.dot} size="small" />
-                  <span className="chat-status-text">{statusLine.text}</span>
-                </div>
-              </div>
-            ) : null}
           </div>
         </div>
       </DrawerContent>

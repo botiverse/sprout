@@ -38,6 +38,26 @@
   padding: var(--p-space-4);
 }
 
+/* Collapse redundant double-card chrome when a Pika card renders a single root <Card>.
+   Outer [data-sprout-frame] keeps its border, radius, focus ring, and optional host strips.
+   Guard against multiple root <Card> siblings regardless of element tag (<section> vs <div>). */
+.chat-block[data-design-system="pika"]
+  [data-sprout-body]:has(> [data-sprout-content] > [data-sprout-root] > .p-card):not(
+    :has(> [data-sprout-content] > [data-sprout-root] > .p-card ~ .p-card)
+  ):not(
+    :has(> [data-sprout-content] > [data-sprout-root] > :not(.p-card):not(style))
+  ) {
+  padding: 0;
+}
+
+.chat-block[data-design-system="pika"]
+  [data-sprout-root]:not(:has(> :not(.p-card):not(style))):not(:has(> .p-card ~ .p-card))
+  > .p-card {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .sprout-pika-host {
   min-width: 0;
   max-width: 100%;
@@ -51,6 +71,69 @@
   width: 100%;
   min-width: 96px;
   flex: 1 1 120px;
+}
+
+.sprout-pika-host .p-button-group.p-button-group--horizontal {
+  max-inline-size: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+
+.sprout-pika-host .p-button-group.p-button-group--horizontal::-webkit-scrollbar {
+  display: none;
+}
+
+@container sprout-card (max-width: 520px) {
+  .sprout-pika-host .p-segmented-control {
+    --pl-segmented-control-column: max-content;
+    --pl-segmented-control-padding-x: 10px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .sprout-pika-host .p-segmented-control::-webkit-scrollbar {
+    display: none;
+  }
+
+  .sprout-pika-host .p-segmented-control.p-segmented-control--block {
+    --pl-segmented-control-column: minmax(max-content, 1fr);
+  }
+}
+
+@container sprout-card (max-width: 460px) {
+  .sprout-pika-host .p-card__content {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+
+  .sprout-pika-host .p-grid[data-sprout-grid-cols="3"] > .p-grid__body,
+  .sprout-pika-host .p-grid[data-sprout-grid-cols="4"] > .p-grid__body,
+  .sprout-pika-host .p-grid[data-sprout-grid-cols="5"] > .p-grid__body,
+  .sprout-pika-host .p-grid[data-sprout-grid-cols="6"] > .p-grid__body {
+    --p-grid-cols: 2 !important;
+  }
+}
+
+@container sprout-card (max-width: 420px) {
+  .sprout-pika-host .p-card {
+    --pl-card-padding-x: 12px;
+    --pl-card-padding-top: 12px;
+    --pl-card-padding-bottom: 12px;
+  }
+
+  .sprout-pika-host [data-sprout-mermaid="true"] {
+    padding: 8px !important;
+  }
+}
+
+@container sprout-card (max-width: 260px) {
+  .sprout-pika-host .p-grid[data-sprout-grid-cols] > .p-grid__body {
+    --p-grid-cols: 1 !important;
+  }
 }
 
 .chat-block [data-sprout-frame-label] {
@@ -173,7 +256,6 @@
   display: flex;
   flex-direction: column;
   gap: var(--p-space-4);
-  min-height: 100%;
 }
 
 .chat-mobile-section {
@@ -183,14 +265,7 @@
 }
 
 .chat-mobile-chats-wrap {
-  flex: 1 1 auto;
   min-height: 0;
-}
-
-.chat-mobile-chats {
-  flex: 1 1 auto;
-  min-height: 160px;
-  max-height: 45dvh;
 }
 
 .chat-mobile-label {
@@ -201,13 +276,26 @@
 }
 
 .chat-drawer-foot {
-  margin-top: auto;
-  padding-top: var(--p-space-3);
-  border-top: 1px solid var(--p-layout-border-color, var(--pw-alias-border-neutral));
+  width: 100%;
   display: flex;
   flex-direction: column;
   gap: var(--p-space-2);
   font-size: var(--p-font-size-3);
+}
+
+.chat-drawer-foot .chat-theme-bar {
+  flex-wrap: wrap;
+}
+
+@media (pointer: coarse) {
+  .chat-drawer-foot .chat-theme-swatches {
+    gap: var(--p-space-1);
+  }
+
+  .chat-drawer-foot .chat-theme-swatch {
+    width: 32px;
+    height: 32px;
+  }
 }
 
 /* ---- responsive ----------------------------------------------------------------------------- */
@@ -220,7 +308,7 @@
   .chat-header {
     height: auto;
     min-height: 52px;
-    padding: var(--p-space-2) var(--p-space-4);
+    padding: var(--p-space-2) var(--p-space-3);
   }
   .chat-title-input {
     min-width: 0;
@@ -228,7 +316,45 @@
     max-width: 100%;
   }
   .chat-model-select { width: 148px; }
-  .chat-column { padding: 0 var(--p-space-4); }
+  .chat-column { padding: 0 var(--p-space-2); }
+  .chat-msg {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    column-gap: var(--p-space-2);
+    row-gap: var(--p-space-1);
+    padding: var(--p-space-2) var(--p-space-1);
+  }
+  .chat-msg-avatar {
+    grid-column: 1;
+    grid-row: 1;
+    padding-top: 0;
+    align-self: center;
+  }
+  .chat-msg-avatar .p-avatar {
+    --pl-avatar-size: 24px;
+    font-size: 11px;
+  }
+  .chat-msg-content {
+    display: contents;
+  }
+  .chat-msg-head {
+    grid-column: 2;
+    grid-row: 1;
+    align-self: center;
+    margin-bottom: 0;
+    gap: 4px 6px;
+  }
+  .chat-msg-body {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .chat-block [data-sprout-body] {
+    padding: var(--p-space-3);
+  }
+  .chat-compact-debug-bar {
+    padding: var(--p-space-2) var(--p-space-3);
+  }
   .chat-suggestion-grid { grid-template-columns: 1fr; }
   .chat-composer-hint { display: none; }
 }

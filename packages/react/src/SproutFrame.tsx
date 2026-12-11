@@ -130,6 +130,16 @@ export const FRAME_WALL: CSSProperties = {
 };
 
 const FRAME_BASE_CSS =
+  `@layer sprout-host,sprout-guest;` +
+  `@layer sprout-host{` +
+  `:where([data-sprout-content] *),:where([data-sprout-content] *)::before,:where([data-sprout-content] *)::after{box-sizing:border-box}` +
+  `:where([data-sprout-root]){min-width:0;max-width:100%}` +
+  `:where([data-sprout-content] img,[data-sprout-content] video,[data-sprout-content] canvas){max-width:100%}` +
+  `:where([data-sprout-content] svg[viewBox]:not([data-sprout-mermaid] svg)){max-width:100%;height:auto}` +
+  `:where([data-sprout-content] pre){max-width:100%;overflow-x:auto}` +
+  `:where([data-sprout-content] table){max-width:100%}` +
+  `:where([data-sprout-content] button,[data-sprout-content] [role="button"],[data-sprout-content] [role="tab"],[data-sprout-content] a,[data-sprout-content] label,[data-sprout-content] summary){touch-action:manipulation}` +
+  `}` +
   `[data-sprout-frame]{--_b:var(--sprout-border,rgba(128,128,128,.28));--_m:var(--sprout-fg-muted,#475569);--_r:var(--sprout-bg-raised,rgba(128,128,128,.06));border:1px solid var(--_b);border-radius:var(--sprout-radius,10px);overflow:hidden;min-width:0}` +
   `[data-sprout-frame-label],[data-sprout-frame-status],[data-sprout-slow-fallback]{padding:6px 12px;font-size:12px;color:var(--_m);overflow-wrap:anywhere}` +
   `[data-sprout-frame-label],[data-sprout-slow-fallback]{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}` +
@@ -144,6 +154,7 @@ const FRAME_BASE_CSS =
   `[data-sprout-skeleton]{display:grid;gap:8px}[data-sprout-skeleton]>div{height:12px;border-radius:6px;background:var(--_b)}` +
   `[data-sprout-content] ::placeholder{color:var(--_m);opacity:1}` +
   `[data-sprout-pending]{opacity:.65}[data-sprout-conflict-field]{outline:2px solid var(--_m);outline-offset:-1px}` +
+  `@container sprout-card (max-width:460px){[data-sprout-root]{overflow-x:auto;overscroll-behavior-x:contain}[data-sprout-content] svg[viewBox]:not([data-sprout-mermaid] svg){min-width:0!important}}` +
   `@container sprout-card (max-width:320px){[data-sprout-row-stack="xs"]{flex-direction:column!important;align-items:stretch!important}}` +
   `@container sprout-card (max-width:400px){[data-sprout-row-stack="sm"]{flex-direction:column!important;align-items:stretch!important}}` +
   `@container sprout-card (max-width:480px){[data-sprout-row-stack="md"]{flex-direction:column!important;align-items:stretch!important}}` +

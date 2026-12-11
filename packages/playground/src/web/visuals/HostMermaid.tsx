@@ -11,7 +11,6 @@ function loadMermaid(): Promise<MermaidModule> {
 }
 
 const DEFAULT_MERMAID_MAX_HEIGHT = 380;
-const MIN_MERMAID_STAGE_HEIGHT = 200;
 
 export interface HostMermaidProps {
   readonly code?: string;
@@ -47,10 +46,9 @@ export function HostMermaid({
       : DEFAULT_MERMAID_MAX_HEIGHT;
 
   // High-water stage height prevents the card and its tabs from jumping vertically when
-  // switching between tall vertical (TD) and compact horizontal (LR) Mermaid presets.
-  const [stableMinH, setStableMinH] = useState<number>(() =>
-    Math.min(maxStageH, MIN_MERMAID_STAGE_HEIGHT),
-  );
+  // switching between tall vertical (TD) and compact horizontal (LR) Mermaid presets,
+  // while starting at 0 so standalone compact LR diagrams do not waste vertical whitespace on mobile.
+  const [stableMinH, setStableMinH] = useState<number>(0);
 
   const diagramText = useMemo(() => {
     if (typeof code === "string" && code.trim()) return code.trim();
@@ -121,7 +119,7 @@ export function HostMermaid({
           svgEl.style.maxWidth = wideDiagram ? "none" : "100%";
           svgEl.style.maxHeight = `${maxStageH}px`;
           svgEl.style.flex = "none";
-          svgEl.style.marginInline = "auto";
+          svgEl.style.marginInline = wideDiagram ? "0" : "auto";
         } else {
           svgEl.style.maxWidth = "100%";
           svgEl.style.maxHeight = `${maxStageH}px`;
@@ -140,7 +138,7 @@ export function HostMermaid({
           if (!rendered) return;
           const measured = Math.ceil(rendered.getBoundingClientRect().height);
           if (measured > 0) {
-            const clamped = Math.min(maxStageH, Math.max(MIN_MERMAID_STAGE_HEIGHT, measured));
+            const clamped = Math.min(maxStageH, measured);
             setStableMinH((prev) => Math.max(prev, clamped));
           }
         });

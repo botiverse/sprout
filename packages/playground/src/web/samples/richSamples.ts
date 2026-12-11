@@ -70,12 +70,13 @@ export default function SkillRecommendations() {
     <section className="sk-wrap">
       <style>{\`
         .sk-wrap { display: grid; gap: 10px; font-family: system-ui, sans-serif; }
-        .sk-item { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 10px; background: var(--sprout-bg-raised); border: 1px solid var(--sprout-border); }
-        .sk-pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--sprout-border); color: var(--sprout-fg-muted); }
-        .sk-btn { padding: 5px 11px; border-radius: 8px; border: 1px solid var(--sprout-border); background: var(--sprout-bg); color: var(--sprout-fg); font-weight: 600; cursor: pointer; }
+        .sk-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 10px; background: var(--sprout-bg-raised); border: 1px solid var(--sprout-border); }
+        .sk-meta { display: grid; gap: 3px; min-width: 0; flex: 1; }
+        .sk-pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--sprout-border); color: var(--sprout-fg-muted); flex-shrink: 0; }
+        .sk-btn { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--sprout-border); background: var(--sprout-bg); color: var(--sprout-fg); font-weight: 600; cursor: pointer; flex-shrink: 0; white-space: nowrap; }
         .sk-btn.on { background: var(--sprout-accent); border-color: var(--sprout-accent); color: var(--sprout-accent-fg, #fff); }
       \`}</style>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <strong>Recommended Skills</strong>
         <span style={{ fontSize: 12, color: "var(--sprout-fg-muted)" }}>{activeIds.length} selected</span>
       </div>
@@ -83,8 +84,8 @@ export default function SkillRecommendations() {
         const on = Boolean(enabled[s.id]);
         return (
           <div key={s.id} className="sk-item">
-            <div style={{ display: "grid", gap: 3 }}>
-              <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+            <div className="sk-meta">
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                 <strong>{s.name}</strong>
                 <span className="sk-pill">{s.tag}</span>
               </div>

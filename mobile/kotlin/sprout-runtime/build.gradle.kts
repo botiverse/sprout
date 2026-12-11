@@ -1,29 +1,33 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
-    kotlin("multiplatform")
-    id("com.android.library")
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.android.kotlin.multiplatform.library)
 }
 
 kotlin {
+    applyDefaultHierarchyTemplate()
+
     jvm()
-    androidTarget()
+    android {
+        namespace = "build.raft.sprout.runtime"
+        compileSdk = 37
+        minSdk = 26
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
     iosArm64()
     iosSimulatorArm64()
 
     sourceSets {
         commonMain.dependencies {
             api(project(":sprout-protocol"))
-            implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.1")
+            api(libs.kotlinx.coroutines.core)
         }
-    }
-}
-
-android {
-    namespace = "build.raft.sprout.runtime"
-    compileSdk = 36
-    defaultConfig { minSdk = 26 }
-    externalNativeBuild {
-        cmake {
-            path = file("../../../packages/quickjs-native/CMakeLists.txt")
+        commonTest.dependencies {
+            implementation(kotlin("test"))
+            implementation(libs.kotlinx.coroutines.test)
         }
     }
 }

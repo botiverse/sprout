@@ -1,12 +1,23 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
-    kotlin("multiplatform")
-    id("com.android.library")
-    id("org.jetbrains.compose")
-    id("org.jetbrains.kotlin.plugin.compose")
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.android.kotlin.multiplatform.library)
+    alias(libs.plugins.jetbrains.compose)
+    alias(libs.plugins.kotlin.compose)
 }
 
 kotlin {
-    androidTarget()
+    applyDefaultHierarchyTemplate()
+
+    android {
+        namespace = "build.raft.sprout.compose"
+        compileSdk = 37
+        minSdk = 26
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
     iosArm64()
     iosSimulatorArm64()
 
@@ -15,16 +26,10 @@ kotlin {
             api(project(":sprout-protocol"))
             api(project(":sprout-runtime"))
             api(project(":sprout-webview"))
-            implementation(compose.runtime)
-            implementation(compose.foundation)
-            implementation(compose.material3)
-            implementation(compose.ui)
+            implementation(libs.cmp.runtime)
+            implementation(libs.cmp.foundation)
+            implementation(libs.cmp.material3)
+            implementation(libs.cmp.ui)
         }
     }
-}
-
-android {
-    namespace = "build.raft.sprout.compose"
-    compileSdk = 36
-    defaultConfig { minSdk = 26 }
 }

@@ -1,10 +1,22 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
-    kotlin("multiplatform")
-    id("com.android.library")
+    alias(libs.plugins.kotlin.multiplatform)
+    alias(libs.plugins.kotlin.serialization)
+    alias(libs.plugins.android.kotlin.multiplatform.library)
 }
 
 kotlin {
-    androidTarget()
+    applyDefaultHierarchyTemplate()
+
+    android {
+        namespace = "build.raft.sprout.webview"
+        compileSdk = 37
+        minSdk = 26
+        compilerOptions {
+            jvmTarget.set(JvmTarget.JVM_17)
+        }
+    }
     iosArm64()
     iosSimulatorArm64()
 
@@ -12,15 +24,14 @@ kotlin {
         commonMain.dependencies {
             api(project(":sprout-protocol"))
             api(project(":sprout-runtime"))
+            api(libs.kotlinx.serialization.json)
         }
         androidMain.dependencies {
-            implementation("androidx.webkit:webkit:1.13.0")
+            implementation(libs.androidx.webkit)
+            implementation(libs.androidx.core.ktx)
+        }
+        commonTest.dependencies {
+            implementation(kotlin("test"))
         }
     }
-}
-
-android {
-    namespace = "build.raft.sprout.webview"
-    compileSdk = 36
-    defaultConfig { minSdk = 26 }
 }

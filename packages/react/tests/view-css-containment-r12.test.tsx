@@ -582,4 +582,35 @@ describe("@sprout-build/react view: CSS/SVG containment & IME regressions R12", 
     }
   });
 
+  it("does not hoist @layer sprout-guest ahead of host stylesheets in SproutFrame base CSS", async () => {
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const root = createRoot(el);
+    try {
+      await act(async () => {
+        root.render(
+          <SproutStaticView
+            snapshot={{
+              protocolVersion: 2,
+              stateSeq: 0,
+              root: { id: "r", tag: "div", children: ["ok"] },
+            }}
+            components={TEST_COMPONENTS}
+            reducedMotion={true}
+          />,
+        );
+      });
+      const headStyles = Array.from(document.head.querySelectorAll("style"))
+        .map((s) => s.textContent ?? "")
+        .join("\n");
+      expect(headStyles).toContain("@layer sprout-host{");
+      expect(headStyles).toContain("[data-sprout-reduced-motion]");
+      expect(headStyles).not.toContain("sprout-guest");
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      el.remove();
+    }
+  });
 });

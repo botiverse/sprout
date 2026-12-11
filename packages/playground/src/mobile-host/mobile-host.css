@@ -1,0 +1,126 @@
+@import "../web/styles.css";
+@import "../web/chat/styles/surface-and-responsive.css";
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: hidden;
+  background: transparent;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+
+#sprout-mobile-root {
+  width: 100%;
+  min-width: 0;
+  display: block;
+}
+
+/* Activate @container sprout-card responsive rules from surface-and-responsive.css on mobile */
+.sprout-mobile-card-stage.chat-block {
+  margin: 0;
+  width: 100%;
+  min-width: 0;
+  container-type: inline-size;
+  container-name: sprout-card;
+}
+
+.sprout-mobile-card-stage .chat-block-surface {
+  width: 100%;
+  min-width: 0;
+}
+
+.sprout-mobile-card-stage .sprout-pika-host {
+  width: 100%;
+  min-width: 0;
+}
+
+/* Mobile-tuned body padding when not already collapsed to 0 by single-root Pika <Card> */
+@container sprout-card (max-width: 420px) {
+  .sprout-mobile-card-stage.chat-block [data-sprout-body] {
+    padding: 12px;
+  }
+
+  .sprout-mobile-card-stage.chat-block[data-design-system="pika"]
+    [data-sprout-body]:has(> [data-sprout-content] > [data-sprout-root] > .p-card):not(
+      :has(> [data-sprout-content] > [data-sprout-root] > .p-card ~ .p-card)
+    ):not(
+      :has(> [data-sprout-content] > [data-sprout-root] > :not(.p-card):not(style))
+    ) {
+    padding: 0;
+  }
+}
+
+/* Allow horizontal scrolling on wide open-HTML / table cards without clipping off-screen */
+.sprout-mobile-card-stage [data-sprout-root] {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.sprout-mobile-card-stage table {
+  max-width: 100%;
+}
+
+.sprout-mobile-secret-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--p-common-border-radius, 8px);
+  border: 1px solid var(--sprout-border, var(--pw-alias-border-neutral, rgba(128, 128, 128, 0.3)));
+  background: var(--sprout-bg-raised, var(--pw-alias-surface-neutral, rgba(128, 128, 128, 0.06)));
+}
+
+.sprout-mobile-secret-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sprout-mobile-secret-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sprout-fg, var(--pw-alias-label-primary, inherit));
+}
+
+.sprout-mobile-secret-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--sprout-fg-muted, var(--pw-alias-label-secondary, #64748b));
+}
+
+.sprout-mobile-secret-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--sprout-border, var(--pw-alias-border-neutral, rgba(128, 128, 128, 0.35)));
+  background: var(--sprout-bg, var(--pw-alias-bg-panel, #ffffff));
+  color: var(--sprout-fg, var(--pw-alias-label-primary, inherit));
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sprout-mobile-secret-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.sprout-mobile-secret-helper {
+  font-size: 12px;
+  color: var(--sprout-fg-muted, var(--pw-alias-label-secondary, #64748b));
+}

@@ -108,13 +108,13 @@ export class SproutRuntime {
   /** Pauses timer/rAF execution and lowers pool eviction priority while offscreen/hidden. */
   pause(): void {
     this.s.paused = true;
-    this.s.pool?.setPriority(this.s.scopeId, "low");
+    this.s.pool?.setPriority(this.s.poolKey, "low");
   }
 
   /** Resumes timer/rAF execution when the card returns to viewport/foreground. */
   resume(): void {
     this.s.paused = false;
-    this.s.pool?.setPriority(this.s.scopeId, this.s.userInteracted ? "interactive" : "normal");
+    this.s.pool?.setPriority(this.s.poolKey, this.s.userInteracted ? "interactive" : "normal");
   }
 
   /** Returns current live QuickJS heap memory usage (or `{ used: 0, limit }` if not hydrated). */
@@ -122,7 +122,7 @@ export class SproutRuntime {
     const fallback = { used: 0, limit: this.s.sandboxOpts.memoryLimit ?? 32 * 1024 * 1024 };
     if (this.s.disposed || !this.hydrated) return fallback;
     if (this.s.pool) {
-      return this.s.pool.peekSandbox(this.s.scopeId, (sb) => sb.memory()) ?? fallback;
+      return this.s.pool.peekSandbox(this.s.poolKey, (sb) => sb.memory()) ?? fallback;
     }
     return this.s.standaloneSandbox ? this.s.standaloneSandbox.memory() : fallback;
   }
@@ -138,7 +138,7 @@ export class SproutRuntime {
     }
     if (this.hydrated && s.sandboxDepth === 0) {
       if (s.pool) {
-        s.pool.peekSandbox(s.scopeId, (sb) => sb.registerModules(s.registeredModules));
+        s.pool.peekSandbox(s.poolKey, (sb) => sb.registerModules(s.registeredModules));
       } else {
         s.standaloneSandbox?.registerModules(s.registeredModules);
       }
@@ -156,7 +156,7 @@ export class SproutRuntime {
     }
     if (this.hydrated && s.sandboxDepth === 0) {
       if (s.pool) {
-        s.pool.peekSandbox(s.scopeId, (sb) => sb.registerVirtualModules(s.virtualModules));
+        s.pool.peekSandbox(s.poolKey, (sb) => sb.registerVirtualModules(s.virtualModules));
       } else {
         s.standaloneSandbox?.registerVirtualModules(s.virtualModules);
       }
@@ -559,7 +559,7 @@ export class SproutRuntime {
     }
 
     if (s.pool) {
-      s.pool.release(s.scopeId);
+      s.pool.release(s.poolKey);
     } else if (s.standaloneSandbox) {
       if (s.sandboxDepth > 0) {
         s.pendingStandaloneDispose = true;

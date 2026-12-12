@@ -12,7 +12,7 @@ import {
   PASSIVE_HOVER_EVENTS,
   VIEW_HOST_COPY,
 } from "../constants.js";
-import { normalizeScopePrefixesJson } from "./snapshotHelpers.js";
+import { normalizeScopePrefixesJson, unwrapStaticSnapshotRoot } from "./snapshotHelpers.js";
 import type {
   PendingActivationEvent,
   ViewMutableRefs,
@@ -83,9 +83,9 @@ export function useEventDispatch(params: UseEventDispatchParams): {
         const seenRoot =
           effectiveFrame?.root ??
           (effectiveEvictedSnapshot
-            ? [effectiveEvictedSnapshot.root]
+            ? unwrapStaticSnapshotRoot(effectiveEvictedSnapshot.root)
             : canUseWarmCache && initialSnapshot
-              ? [initialSnapshot.root]
+              ? unwrapStaticSnapshotRoot(initialSnapshot.root)
               : null);
         const seenSeq =
           effectiveFrame?.stateSeq ??

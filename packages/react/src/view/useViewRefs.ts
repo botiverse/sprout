@@ -45,7 +45,6 @@ export interface ExtendedViewRefs {
   readonly containerRef: MutableRefObject<HTMLDivElement | null>;
   readonly runtimeGenRef: MutableRefObject<number>;
   readonly isUnmountingRef: MutableRefObject<boolean>;
-  readonly initialSnapshotRef: MutableRefObject<StaticTreeSnapshot | null | undefined>;
   readonly initialColorSchemeRef: MutableRefObject<"light" | "dark">;
   readonly initialChatContextRef: MutableRefObject<string | null>;
   readonly initialReducedMotionRef: MutableRefObject<boolean>;
@@ -74,7 +73,6 @@ export function useViewRefs(init: UseViewRefsInit): ExtendedViewRefs {
   const prefetchedSpecsRef = useRef<Set<string>>(new Set());
   const inFlightSpecsRef = useRef<Set<string>>(new Set());
   const prefetchDiagnosticsRef = useRef<Map<string, readonly Diagnostic[]>>(new Map());
-  const initialSnapshotRef = useRef(init.initialSnapshot);
   const activeDispatchInputRef = useRef<ActiveDispatchInput | null>(null);
   const activeDispatchEmittedOpsRef = useRef<Map<string, SharedOpRequest> | null>(null);
   const activeDispatchSuppressedOpsRef = useRef<string[] | null>(null);
@@ -155,7 +153,6 @@ export function useViewRefs(init: UseViewRefsInit): ExtendedViewRefs {
     containerRef,
     runtimeGenRef,
     isUnmountingRef,
-    initialSnapshotRef,
     initialColorSchemeRef,
     initialChatContextRef,
     initialReducedMotionRef,
@@ -201,7 +198,6 @@ export function useSyncViewRefs(params: SyncViewRefsParams): void {
     initialColorSchemeRef,
     initialChatContextRef,
     initialReducedMotionRef,
-    initialSnapshotRef,
     actorRef,
     refs,
   } = ext;
@@ -224,7 +220,6 @@ export function useSyncViewRefs(params: SyncViewRefsParams): void {
     initialColorSchemeRef.current = resolvedScheme;
     initialChatContextRef.current = chatContext;
     initialReducedMotionRef.current = reducedMotion;
-    initialSnapshotRef.current = initialSnapshot;
     actorRef.current = actor;
     refs.cbRef.current = callbacks;
 

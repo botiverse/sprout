@@ -185,6 +185,20 @@ export function allocateScopeId(): string {
   return `spv2_${nextV2ScopeNum++}_`;
 }
 
+let nextPoolKeyNum = 1;
+/**
+ * Allocates a private, per-runtime-instance `SandboxPool` slot key completely decoupled from
+ * `scopeId` and any caller/snapshot-controlled input so two `SproutRuntime` instances can never
+ * share a pooled QuickJS context (even across duplicate bundled copies of `@sprout-build/core`).
+ */
+export function allocatePoolKey(): string {
+  const rand =
+    typeof globalThis.crypto?.randomUUID === "function"
+      ? globalThis.crypto.randomUUID()
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  return `rt_pool_${nextPoolKeyNum++}_${rand}`;
+}
+
 export function isSandboxError(err: unknown): err is SandboxError {
   try {
     return err instanceof SandboxError;

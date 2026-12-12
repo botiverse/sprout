@@ -155,7 +155,7 @@ export function executeDispatch(
       }
       if (!s.paused) {
         s.userInteracted = true;
-        s.pool?.setPriority(s.scopeId, "interactive");
+        s.pool?.setPriority(s.poolKey, "interactive");
       }
     } catch (err) {
       s.inDispatch = false;

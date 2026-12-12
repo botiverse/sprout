@@ -1,6 +1,6 @@
 {
   "name": "@sprout-build/react",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Host-agnostic React renderer, zero-QuickJS static renderer, and component registry for Sprout.",
   "keywords": [
     "sprout",

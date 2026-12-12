@@ -2,6 +2,15 @@
 
 All notable changes to Sprout are documented in this file.
 
+## [0.0.2] - 2026-12-12
+
+### Security
+- **Cross-card `SandboxPool` hard isolation (`@sprout-build/core`, `@sprout-build/react`, #77):** Decoupled `SandboxPool` keying from `scopeId` completely by allocating an internal, private per-runtime `poolKey` (monotonic counter + random entropy) that cannot be specified or influenced by caller options or snapshot props. Removed `detectSnapshotScopePrefix()` / `preservedScopeId` from `useRuntimeLifecycle` so snapshot content never feeds back into `SproutRuntime` options.
+
+### Fixed
+- **First-click replay on `selfCheckSprout` (`sc_`-prefixed) and fragment snapshots (`@sprout-build/react`, #77):** Replaced global JSON regex substitution in `normalizeScopePrefixesJson()` with structural VNode normalization restricted exclusively to sanitizer-scoped HTML/SVG attributes (`id`, `name` on form/details tags, `ID_LIST_HTML_ATTRS`, local `#href`, SVG paint/clip `url(#...)`, inline `style` `url(#...)`, and `<style>` ID refs), keeping body text and non-scoped props strictly compared byte-for-byte. Unwrapped `sp_frag_root` fragment snapshots during pre-hydration replay checks.
+- **Mobile & WebView parity (`@sprout-build/react`, `@sprout-build/mobile-shell`, #75, #76):** Fixed React 19 `@layer sprout-guest` stylesheet hoisting in `SproutFrame`, container-responsive mobile narrow-card widths, pointer capture & ECharts tooltip confinement, narrow Mermaid alignment, and 5 `mobile-shell` WebView runtime fixes.
+
 ## [0.0.1] - 2026-12-11
 
 Initial `0.0.1` release of the `@sprout-build/*` V2 generative UI runtime and SDK.

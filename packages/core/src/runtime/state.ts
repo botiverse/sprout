@@ -24,6 +24,7 @@ import {
   DEFAULT_MAX_HOST_ACTIONS_PER_DISPATCH,
   DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH,
   DEFAULT_MAX_OPS_PER_DISPATCH,
+  allocatePoolKey,
   allocateScopeId,
   emptySnapshot,
   frameFingerprint,
@@ -37,6 +38,8 @@ import type {
 export interface RuntimeState {
   readonly messageId: string;
   readonly scopeId: string;
+  /** Internal monotonic unique pool slot key, never derived from `scopeId` or snapshot content. */
+  readonly poolKey: string;
   readonly components: ComponentRegistryPolicy;
   readonly componentNames: readonly string[];
   readonly manifest?: HostManifest;
@@ -156,6 +159,7 @@ export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState 
   return {
     messageId: options.messageId,
     scopeId: options.scopeId ?? allocateScopeId(),
+    poolKey: allocatePoolKey(),
     components,
     componentNames: Object.keys(components),
     manifest: options.manifest,
@@ -261,7 +265,7 @@ export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState 
 }
 
 export function isRuntimeHydrated(s: RuntimeState): boolean {
-  return s.pool ? s.pool.has(s.scopeId) && s.isHydrated : s.standaloneSandbox !== null && s.isHydrated;
+  return s.pool ? s.pool.has(s.poolKey) && s.isHydrated : s.standaloneSandbox !== null && s.isHydrated;
 }
 
 export function pushDiag(s: RuntimeState, code: Diagnostic["code"], message: string): void {

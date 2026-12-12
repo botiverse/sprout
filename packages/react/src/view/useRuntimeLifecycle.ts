@@ -4,11 +4,10 @@
  */
 import { useEffect, useRef } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
-import type { ActorIdentity, ComponentRegistryPolicy, StaticTreeSnapshot } from "@sprout-build/protocol";
+import type { ActorIdentity, ComponentRegistryPolicy } from "@sprout-build/protocol";
 import type { SandboxPool, SproutRuntime, V2SurfaceFrame } from "@sprout-build/core";
 import { setEngineBooting } from "../context.js";
 import { buildRuntimeCallbacks } from "./buildRuntimeCallbacks.js";
-import { detectSnapshotScopePrefix } from "./snapshotHelpers.js";
 import type { RuntimeBinding, ViewMutableRefs, ViewStateSetters } from "./types.js";
 import type { OpSettlementApi } from "./useOpSettlement.js";
 
@@ -31,7 +30,6 @@ export interface UseRuntimeLifecycleParams {
   readonly containerRef: MutableRefObject<HTMLDivElement | null>;
   readonly runtimeGenRef: MutableRefObject<number>;
   readonly isUnmountingRef: MutableRefObject<boolean>;
-  readonly initialSnapshotRef: MutableRefObject<StaticTreeSnapshot | null | undefined>;
   readonly initialColorSchemeRef: MutableRefObject<"light" | "dark">;
   readonly initialChatContextRef: MutableRefObject<string | null>;
   readonly initialReducedMotionRef: MutableRefObject<boolean>;
@@ -64,7 +62,6 @@ export function useRuntimeLifecycle(params: UseRuntimeLifecycleParams): void {
     containerRef,
     runtimeGenRef,
     isUnmountingRef,
-    initialSnapshotRef,
     initialColorSchemeRef,
     initialChatContextRef,
     initialReducedMotionRef,
@@ -212,7 +209,6 @@ export function useRuntimeLifecycle(params: UseRuntimeLifecycleParams): void {
         }
         if (cancelled || refs.committedIdentityRef.current !== capturedIdentityKey) return;
 
-        const preservedScopeId = detectSnapshotScopePrefix(initialSnapshotRef.current?.root);
         let rtRef!: SproutRuntime;
         const callbacks = buildRuntimeCallbacks({
           getRuntime: () => rtRef,
@@ -228,7 +224,6 @@ export function useRuntimeLifecycle(params: UseRuntimeLifecycleParams): void {
         });
         const rt = new mod.SproutRuntime({
           messageId,
-          ...(preservedScopeId ? { scopeId: preservedScopeId } : {}),
           components: componentRulesRef,
           manifest: refs.cbRef.current.manifest,
           modulePolicy: refs.cbRef.current.modulePolicy,

@@ -9,8 +9,12 @@ export const MAX_VISIBLE_HOST_ROWS = 3;
 
 export const SAFE_COMPONENT_NAME_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
 export const SAFE_SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
-export const SPV2_PREFIX_GLOBAL_RE = /spv2_\d+_/g;
-export const SPV2_PREFIX_CAPTURE_RE = /(spv2_\d+_)/;
+/**
+ * Anchored matcher for Sprout's built-in runtime scope prefixes (`spv2_<n>_` from `allocateScopeId`
+ * and `sc_` from `selfCheckSprout`). Applied ONLY to sanitizer-scoped attribute values during
+ * pre-hydration tree parity checks — never to body text or arbitrary props.
+ */
+export const KNOWN_RUNTIME_SCOPE_PREFIX_RE = /^(?:spv2_\d+_|sc_)/;
 
 export const BUILTIN_VIRTUAL_IMPORTS: ReadonlySet<string> = /* @__PURE__ */ new Set([
   "react",

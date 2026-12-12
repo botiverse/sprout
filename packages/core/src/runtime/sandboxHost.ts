@@ -140,7 +140,7 @@ export function invalidateSandbox(s: RuntimeState): void {
   ensureLastFrameFingerprint(s);
   s.isHydrated = false;
   if (s.pool) {
-    s.pool.release(s.scopeId);
+    s.pool.release(s.poolKey);
   } else if (s.standaloneSandbox) {
     if (s.sandboxDepth > 0) {
       s.pendingStandaloneDispose = true;
@@ -358,12 +358,12 @@ export function withActiveSandbox<T>(
 
   if (s.pool) {
     if (!touch) {
-      const peeked = s.pool.peekSandbox(s.scopeId, (sb) => run(sb, false));
+      const peeked = s.pool.peekSandbox(s.poolKey, (sb) => run(sb, false));
       if (peeked !== undefined) return peeked;
     }
     const priority = s.paused ? "low" : s.userInteracted ? "interactive" : "normal";
     return s.pool.withSandbox(
-      s.scopeId,
+      s.poolKey,
       () => {
         s.isHydrated = false;
         return createFreshSandbox(s);

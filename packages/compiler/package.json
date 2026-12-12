@@ -1,6 +1,6 @@
 {
   "name": "@sprout-build/compiler",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Tolerant incremental streaming JSX/TSX compiler and zero-exec header extractor for Sprout.",
   "keywords": [
     "sprout",

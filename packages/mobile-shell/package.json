@@ -1,6 +1,6 @@
 {
   "name": "@sprout-build/mobile-shell",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "Sandboxed offline WebView rendering shell for Sprout on Android WebView and iOS WKWebView.",
   "keywords": [
     "sprout",

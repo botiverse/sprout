@@ -15,7 +15,6 @@ const mountedRoots: Array<{ root: ReturnType<typeof createRoot>; el: HTMLDivElem
 
 const VIEWER_B: ActorIdentity = {
   actorId: "u_viewer_b",
-  displayName: "Viewer B",
   isAuthor: false,
   isChannelMember: true,
   isAgent: false,
@@ -351,7 +350,9 @@ describe("@sprout-build/react security & hydration: pool isolation and first-cli
           actor={AUTHOR}
           pool={sharedPool}
           hydrateMode="on-interaction"
-          onSharedOp={(op) => victimOps.push(op)}
+          onSharedOp={(op) => {
+            victimOps.push(op);
+          }}
           loadCore={async () => sproutCore}
         />,
       );
@@ -364,7 +365,9 @@ describe("@sprout-build/react security & hydration: pool isolation and first-cli
           actor={VIEWER_B}
           pool={sharedPool}
           hydrateMode="on-interaction"
-          onSharedOp={(op) => attackerOps.push(op)}
+          onSharedOp={(op) => {
+            attackerOps.push(op);
+          }}
           loadCore={async () => sproutCore}
         />,
       );

@@ -5,7 +5,6 @@ import { AUTHOR_ACTOR as AUTHOR, HARDENING_COMPONENTS as CATALOG, textContent as
 
 const MEMBER_B: ActorIdentity = {
   actorId: "user_bob",
-  displayName: "Bob",
   isAuthor: false,
   isChannelMember: true,
   isAgent: false,

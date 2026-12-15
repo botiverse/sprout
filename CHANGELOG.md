@@ -2,6 +2,15 @@
 
 All notable changes to Sprout are documented in this file.
 
+## [0.0.3] - 2026-12-15
+
+### Fixed
+- **First-click silent-drop elimination (`@sprout-build/core`, `@sprout-build/react`, #79):**
+  - Skipped the initial mount pass in `useSyncViewRefs`'s `cardIdentityKey` reset `useEffect` so clicks arriving between DOM commit/paint and React's passive mount effect flush are never wiped from `pendingActivationQueueRef`.
+  - Tracked `syncedRuntimeRef` so clicks arriving between `runtimeRef.current = rt` and the first `updateSource()` completion keep queueing (and are not drained while `waitingOnModules`); updated `executeDispatch()` in `@sprout-build/core` so dispatching to an uncompiled or disposed runtime returns an explicit `RUNTIME_ERROR` (`replayed: false`) that surfaces `actionFailed` instead of an empty silent result.
+  - Surfaced `VIEW_HOST_COPY.actionFailed` in `useRuntimeLifecycle`'s `catch` handler when `loadCore()` / `initEngine()` rejects after a user click on a warm-cached view (while preserving retry on the next click).
+  - Preserved `sessionEpoch` / `cardIdentityKey` and queued clicks in `SproutView` when an unresolved viewer (`""` or `"anonymous"`) finishes sign-in to a real user ID, while continuing to reset card state on real-to-real user switches, sign-out (`real -> unresolved`), or role-flag changes.
+
 ## [0.0.2] - 2026-12-12
 
 ### Security

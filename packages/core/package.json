@@ -1,6 +1,6 @@
 {
   "name": "@sprout-build/core",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Hardened QuickJS-WASM micro-React runtime, VNode sanitizer, SandboxPool, and AX diagnostics for Sprout.",
   "keywords": [
     "sprout",

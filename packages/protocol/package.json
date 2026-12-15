@@ -1,6 +1,6 @@
 {
   "name": "@sprout-build/protocol",
-  "version": "0.0.2",
+  "version": "0.0.3",
   "description": "Shared-state protocol, viewer projection, plain-text fallback, and VNode/HTML/CSS/SVG allowlists for Sprout.",
   "keywords": [
     "sprout",

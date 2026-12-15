@@ -221,9 +221,12 @@ export function useSourceAndTickSync(params: UseSourceAndTickSyncParams): void {
       if (!streaming && !waitingOnModules) {
         setters.setNeedsSourceSync(false);
       }
+      if (!waitingOnModules && res.frame !== null) {
+        refs.syncedRuntimeRef.current = liveRt;
+      }
 
       const queued = refs.pendingActivationQueueRef.current;
-      if (queued.length > 0) {
+      if (!waitingOnModules && queued.length > 0) {
         refs.pendingActivationQueueRef.current = [];
         setters.setActivatingNodeIds(new Set());
         if (res.frame && !res.error && !refs.cbRef.current.effectiveReadOnly && !streaming) {

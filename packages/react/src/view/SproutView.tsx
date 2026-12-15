@@ -63,6 +63,18 @@ const EMPTY_TRANSPARENCY = {
   wakeLogs: [] as readonly HostWakeLogEntry[],
 };
 
+function isUnresolvedActorId(actorId: string): boolean {
+  const trimmed = actorId.trim();
+  return trimmed.length === 0 || trimmed === "anonymous";
+}
+
+interface ViewerIdentityState {
+  readonly messageId: string;
+  readonly resolvedActorId: string | null;
+  readonly actorFlags: string;
+  readonly sessionEpoch: number;
+}
+
 export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function SproutView(
   {
     messageId,
@@ -122,7 +134,57 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
   ref,
 ): ReactNode {
   const activeComponents = components ?? EMPTY_COMPONENT_REGISTRY;
-  const actorKey = `${actor.actorId}:${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
+  const actorFlags = `${actor.isAuthor ? 1 : 0}:${actor.isChannelMember ? 1 : 0}:${actor.isAgent ? 1 : 0}`;
+  const currentResolvedActorId = isUnresolvedActorId(actor.actorId) ? null : actor.actorId;
+  const [viewerIdentity, setViewerIdentity] = useState<ViewerIdentityState>(() => ({
+    messageId,
+    resolvedActorId: currentResolvedActorId,
+    actorFlags,
+    sessionEpoch: 0,
+  }));
+  let effectiveViewerIdentity = viewerIdentity;
+  if (viewerIdentity.messageId !== messageId) {
+    effectiveViewerIdentity = {
+      messageId,
+      resolvedActorId: currentResolvedActorId,
+      actorFlags,
+      sessionEpoch: 0,
+    };
+    setViewerIdentity(effectiveViewerIdentity);
+  } else if (viewerIdentity.resolvedActorId === null) {
+    if (currentResolvedActorId !== null) {
+      // Unresolved ("", "anonymous") -> real user id is the same viewer finishing sign-in:
+      // preserve sessionEpoch so cardIdentityKey does not reset and queued clicks replay.
+      effectiveViewerIdentity = {
+        messageId,
+        resolvedActorId: currentResolvedActorId,
+        actorFlags,
+        sessionEpoch: viewerIdentity.sessionEpoch,
+      };
+      setViewerIdentity(effectiveViewerIdentity);
+    } else if (viewerIdentity.actorFlags !== actorFlags) {
+      effectiveViewerIdentity = {
+        messageId,
+        resolvedActorId: null,
+        actorFlags,
+        sessionEpoch: viewerIdentity.sessionEpoch + 1,
+      };
+      setViewerIdentity(effectiveViewerIdentity);
+    }
+  } else if (
+    viewerIdentity.resolvedActorId !== currentResolvedActorId ||
+    viewerIdentity.actorFlags !== actorFlags
+  ) {
+    // Switching between two real users, signing out (real -> unresolved), or changing role flags resets.
+    effectiveViewerIdentity = {
+      messageId,
+      resolvedActorId: currentResolvedActorId,
+      actorFlags,
+      sessionEpoch: viewerIdentity.sessionEpoch + 1,
+    };
+    setViewerIdentity(effectiveViewerIdentity);
+  }
+  const actorKey = String(effectiveViewerIdentity.sessionEpoch);
   const cardIdentityKey = `${messageId}\0${actorKey}`;
   const [hostIdBase] = useState(() => nextSvgScopePrefix().replace(/_$/, ""));
   const sourceHash = useMemo(() => computeSourceHash(source), [source]);

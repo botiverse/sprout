@@ -30,7 +30,19 @@ export function executeDispatch(
   opts: DispatchOptions = {},
 ): SproutRuntimeUpdateResult {
   if (s.disposed || !s.compiledCode) {
-    return { frame: null, declaration: s.currentDeclaration, diagnostics: [] };
+    const error = {
+      code: "RUNTIME_ERROR" as const,
+      message: s.disposed
+        ? "Cannot dispatch event on a disposed runtime."
+        : "Cannot dispatch event before source has been compiled.",
+    };
+    return {
+      frame: null,
+      declaration: s.currentDeclaration,
+      replayed: false,
+      error,
+      diagnostics: [{ code: error.code, message: error.message }],
+    };
   }
   if (s.sandboxDepth > 0) {
     const error = {

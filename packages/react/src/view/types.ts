@@ -237,6 +237,7 @@ export interface ViewCallbackBag {
 
 export interface ViewMutableRefs {
   readonly runtimeRef: MutableRefObject<SproutRuntime | null>;
+  readonly syncedRuntimeRef: MutableRefObject<SproutRuntime | null>;
   readonly runtimeBindingsRef: MutableRefObject<WeakMap<SproutRuntime, RuntimeBinding>>;
   readonly tickEpochRef: MutableRefObject<number>;
   readonly tickCancelRef: MutableRefObject<(() => void) | null>;

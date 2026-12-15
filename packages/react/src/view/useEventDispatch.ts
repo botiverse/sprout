@@ -79,7 +79,7 @@ export function useEventDispatch(params: UseEventDispatchParams): {
       setters.setHostNotice(null);
 
       const rt = getLiveRuntime();
-      if (!rt) {
+      if (!rt || refs.syncedRuntimeRef.current !== rt) {
         const seenRoot =
           effectiveFrame?.root ??
           (effectiveEvictedSnapshot

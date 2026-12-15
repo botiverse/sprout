@@ -6,6 +6,7 @@ import { useEffect, useRef } from "react";
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import type { ActorIdentity, ComponentRegistryPolicy } from "@sprout-build/protocol";
 import type { SandboxPool, SproutRuntime, V2SurfaceFrame } from "@sprout-build/core";
+import { VIEW_HOST_COPY } from "../constants.js";
 import { setEngineBooting } from "../context.js";
 import { buildRuntimeCallbacks } from "./buildRuntimeCallbacks.js";
 import type { RuntimeBinding, ViewMutableRefs, ViewStateSetters } from "./types.js";
@@ -242,6 +243,7 @@ export function useRuntimeLifecycle(params: UseRuntimeLifecycleParams): void {
         rtRef = rt;
         createdRuntime = rt;
         refs.runtimeBindingsRef.current.set(rt, binding);
+        refs.syncedRuntimeRef.current = null;
         refs.runtimeRef.current = rt;
         refs.prefetchedSpecsRef.current.clear();
         refs.inFlightSpecsRef.current.clear();
@@ -255,11 +257,15 @@ export function useRuntimeLifecycle(params: UseRuntimeLifecycleParams): void {
         setRuntimeGen(runtimeGenRef.current);
       } catch (err) {
         if (!cancelled && refs.committedIdentityRef.current === capturedIdentityKey) {
+          const hadQueuedInteraction = refs.pendingActivationQueueRef.current.length > 0;
           refs.pendingActivationQueueRef.current = [];
           setters.setActivatingNodeIds(new Set());
           setters.setNeedsSourceSync(false);
           setters.setShowColdSkeleton(false);
           setters.setHydrationFailed(true);
+          if (hadQueuedInteraction) {
+            setters.setHostNotice(VIEW_HOST_COPY.actionFailed(refs.cbRef.current.locale));
+          }
           binding.onDiagnostics?.([
             {
               code: "RUNTIME_ERROR",
@@ -285,6 +291,7 @@ export function useRuntimeLifecycle(params: UseRuntimeLifecycleParams): void {
       if (createdRuntime) {
         refs.pendingActivationQueueRef.current = [];
         setters.setActivatingNodeIds(new Set());
+        if (refs.syncedRuntimeRef.current === createdRuntime) refs.syncedRuntimeRef.current = null;
         if (refs.runtimeRef.current === createdRuntime) refs.runtimeRef.current = null;
         const allowUnmountFlush =
           isUnmountingRef.current &&

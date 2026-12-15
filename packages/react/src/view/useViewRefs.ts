@@ -55,6 +55,7 @@ export interface ExtendedViewRefs {
 export function useViewRefs(init: UseViewRefsInit): ExtendedViewRefs {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const runtimeRef = useRef<SproutRuntime | null>(null);
+  const syncedRuntimeRef = useRef<SproutRuntime | null>(null);
   const runtimeBindingsRef = useRef<WeakMap<SproutRuntime, RuntimeBinding>>(new WeakMap());
   const runtimeGenRef = useRef(0);
   const tickEpochRef = useRef(0);
@@ -105,6 +106,7 @@ export function useViewRefs(init: UseViewRefsInit): ExtendedViewRefs {
   const refs = useMemo<ViewMutableRefs>(
     () => ({
       runtimeRef,
+      syncedRuntimeRef,
       runtimeBindingsRef,
       tickEpochRef,
       tickCancelRef,
@@ -259,7 +261,11 @@ export function useSyncViewRefs(params: SyncViewRefsParams): void {
     }
   });
 
+  const lastResetIdentityRef = useRef(cardIdentityKey);
   useEffect(() => {
+    if (lastResetIdentityRef.current === cardIdentityKey) return;
+    lastResetIdentityRef.current = cardIdentityKey;
+    refs.syncedRuntimeRef.current = null;
     refs.pendingActivationQueueRef.current = [];
     refs.pendingStageConfirmRef.current = null;
     refs.lastStreamSyncAtRef.current = 0;

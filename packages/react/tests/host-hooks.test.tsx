@@ -2,7 +2,8 @@
 import { act } from "react";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as sproutCore from "@sprout-build/core";
-import { SproutView } from "../src/view";
+import { SproutStaticView } from "../src/static";
+import { SproutView, findSproutNode, getSproutNodeId } from "../src/view";
 import { AUTHOR, TEST_COMPONENTS, createDomMount, flushMicrotasks } from "./helpers";
 
 const mounts: Array<{ root: ReturnType<typeof createDomMount>["root"]; el: HTMLDivElement }> = [];
@@ -73,5 +74,87 @@ describe("@sprout-build/react host hooks", () => {
     await flushMicrotasks();
     expect(el.querySelector("[data-sprout-frame] [data-sprout-frame-label]")?.textContent).toContain("Card");
     expect(el.querySelector("[data-sprout-unframed]")).toBeNull();
+  });
+
+  it("nodeIds writes stable VNode ids to the DOM and resolves them back", async () => {
+    const src = (order: string[]) => `
+      const ITEMS = ${JSON.stringify(order)};
+      export default function App() {
+        return (
+          <ul>
+            {ITEMS.map((k) => <li key={k}><b>{k}</b></li>)}
+          </ul>
+        );
+      }
+    `;
+    const { root, el } = mount();
+    const render = async (order: string[], nodeIds: boolean) => {
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="m_nodes"
+            source={src(order)}
+            actor={AUTHOR}
+            components={TEST_COMPONENTS}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+            nodeIds={nodeIds}
+          />,
+        );
+      });
+      await flushMicrotasks();
+    };
+
+    await render(["a", "b", "c"], false);
+    expect(el.querySelector("[data-sprout-node]")).toBeNull();
+
+    await render(["a", "b", "c"], true);
+    const items = [...el.querySelectorAll("li")];
+    expect(items).toHaveLength(3);
+    const ids = items.map((li) => li.getAttribute("data-sprout-node"));
+    expect(new Set(ids).size).toBe(3);
+    for (const id of ids) expect(id).toMatch(/^[A-Za-z_][A-Za-z0-9_:-]*$/);
+    const bId = ids[1]!;
+    expect(findSproutNode(el, bId)?.textContent).toBe("b");
+    expect(bId).toContain("k_b");
+    expect(getSproutNodeId(items[1]!)).toBe(bId);
+    expect(getSproutNodeId(items[1]!.querySelector("b"))).toBe(items[1]!.querySelector("b")!.getAttribute("data-sprout-node"));
+    expect(getSproutNodeId(document.body)).toBeNull();
+    expect(findSproutNode(el, "nope")).toBeNull();
+
+    // Reordering keyed items keeps each item's id (anchors survive author reorders).
+    await render(["c", "b", "a"], true);
+    expect(findSproutNode(el, bId)?.textContent).toBe("b");
+    expect(findSproutNode(el, ids[0]!)?.textContent).toBe("a");
+    expect(el.querySelector("li")?.textContent).toBe("c");
+  });
+
+  it("SproutStaticView nodeIds annotates HTML and SVG elements but not host components", async () => {
+    const { root, el } = mount();
+    await act(async () => {
+      root.render(
+        <SproutStaticView
+          nodeIds
+          components={TEST_COMPONENTS}
+          slowCardMs={0}
+          snapshot={{
+            protocolVersion: 2,
+            stateSeq: 0,
+            root: {
+              id: "n0",
+              tag: "div",
+              children: [
+                { id: "n0:p", tag: "p", children: ["text"] },
+                { id: "n0:svg", tag: "svg", props: { viewBox: "0 0 10 10" }, children: [{ id: "n0:svg:c", tag: "circle", props: { r: 2 } }] },
+                { id: "n0:card", tag: "Card", props: { title: "T" } },
+              ],
+            },
+          }}
+        />,
+      );
+    });
+    expect(findSproutNode(el, "n0:p")?.tagName).toBe("P");
+    expect(findSproutNode(el, "n0:svg:c")?.tagName.toLowerCase()).toBe("circle");
+    expect(findSproutNode(el, "n0:card")).toBeNull();
   });
 });

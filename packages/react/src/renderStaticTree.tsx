@@ -32,6 +32,7 @@ import type {
   StaticEventArgument,
   V2EventDispatcher,
 } from "./staticTypes.js";
+import { SPROUT_NODE_ATTR } from "./domIds.js";
 import { GuardedTextInput } from "./textInput.js";
 
 export interface RenderStaticTreeOptions {
@@ -56,6 +57,11 @@ export interface RenderStaticTreeOptions {
   readonly conflictFields?: Readonly<Record<string, ConflictFieldMeta>>;
   /** Called when the user edits a conflicting text field so `"Use mine"` sends live input text. */
   readonly onConflictDraftChange?: (nodeId: string, nextValue: string) => void;
+  /**
+   * Write each HTML/SVG element's stable VNode id (e.g. `n0:r:n2:k_42`) to the DOM as
+   * `data-sprout-node` (default `false`). Host-registered components are not annotated.
+   */
+  readonly nodeIds?: boolean;
   readonly maxDepth?: number;
   readonly maxNodes?: number;
   readonly renderNotice?: (code: string, message: string, nodeId: string) => ReactNode;
@@ -97,6 +103,7 @@ export function renderStaticTree(
   const bo = { scopePrefix, keyframes, svgRefs, dropAuthorStyle, shapeBudget };
   const ro = options.readOnly === true;
   const lb = ro || options.linksHeld === true;
+  const withNodeIds = options.nodeIds === true;
   const { dispatch } = options;
 
   const takeText = (s: string, max: number): string => {
@@ -176,7 +183,9 @@ export function renderStaticTree(
 
     const el = node as unknown as ProtocolVElement;
     const tag = typeof el.tag === "string" ? el.tag : "";
-    const id = typeof el.id === "string" && SAFE_ID_RE.test(el.id) ? el.id : `n_${ctr.n}`;
+    const stableId = typeof el.id === "string" && SAFE_ID_RE.test(el.id);
+    const id = stableId ? (el.id as string) : `n_${ctr.n}`;
+    const nodeAttr = withNodeIds && stableId ? id : undefined;
     const rawKids = Array.isArray(el.children) ? el.children : undefined;
     const rawProps = isPlain(el.props) ? el.props : undefined;
 
@@ -188,6 +197,7 @@ export function renderStaticTree(
         id,
         ctr,
       );
+      if (nodeAttr) svgProps[SPROUT_NODE_ATTR] = nodeAttr;
       if (!ro) Object.assign(svgProps, bindVNodeEvents(el.events, id, dispatch));
       return createElement(tag, svgProps, ...renderKids(rawKids, depth, preval, true, null, ancestors, null));
     }
@@ -215,9 +225,10 @@ export function renderStaticTree(
       if (prep.dropElement) return null;
       if (prep.blockedImage && tag === "img") {
         const alt = prep.imageAlt;
-        return createElement("span", { key: id, "data-sprout-readonly-media": "", role: alt ? "img" : undefined, "aria-label": alt || undefined }, alt);
+        return createElement("span", { key: id, "data-sprout-readonly-media": "", [SPROUT_NODE_ATTR]: nodeAttr, role: alt ? "img" : undefined, "aria-label": alt || undefined }, alt);
       }
       const htmlProps = capVNodeProps(prep.props, id, ctr);
+      if (nodeAttr) htmlProps[SPROUT_NODE_ATTR] = nodeAttr;
       const nm = readNodeMeta(id);
       if (nm.pending || nm.stagePending) htmlProps["data-sprout-pending"] = "";
       if (options.activatingNodeIds?.has(id)) {

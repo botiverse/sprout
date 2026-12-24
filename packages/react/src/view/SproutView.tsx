@@ -103,6 +103,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     footer,
     maxHeight,
     framed = true,
+    nodeIds = false,
     className,
     style,
     confirmIrreversibleStage = true,
@@ -633,6 +634,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         theme={theme}
         maxHeight={maxHeight}
         framed={framed}
+        nodeIds={nodeIds}
         fadeIn={refs.didFadeRef.current}
         errorResetKey={`${cardIdentityKey}:${effectiveFrame?.revision ?? 0}`}
         slowCardMs={slowCardMs}

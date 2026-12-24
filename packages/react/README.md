@@ -25,6 +25,17 @@ Host-agnostic React renderer for Sprout V2: lazy-hydrating `<SproutView>`, zero-
 
 `label` is ignored when unframed. Host status/footer rows still render (as unstyled siblings after `[data-sprout-content]`) whenever there is something to show, because they carry user-facing shared-state controls.
 
+### Stable element anchors (`nodeIds`)
+
+Every rendered element has a stable VNode id: a key path such as `n0:r:n2:k_42` that depends on the component tree and author `key`s, not on sibling position, so it survives re-renders, reloads, and reordering of keyed items. Opt in with `<SproutView nodeIds>` (or `<SproutStaticView nodeIds>`) to write it to the DOM as `data-sprout-node` on every HTML/SVG element (host-registered components are not annotated), then resolve it with the helpers exported from `@sprout-build/react` and `@sprout-build/react/view` (kept out of `/static` to hold its bundle budget):
+
+```ts
+import { findSproutNode, getSproutNodeId } from "@sprout-build/react/view";
+
+const id = getSproutNodeId(event.target as Element); // nearest annotated element, e.g. "n0:r:n2:k_42"
+const el = findSproutNode(hostWrapper, id);            // Element | null
+```
+
 ## Peer Dependencies
 
 - `react` `^19`

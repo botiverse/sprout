@@ -6,6 +6,7 @@ All notable changes to Sprout are documented in this file.
 
 ### Added
 - **`framed={false}` on `<SproutView>` (`@sprout-build/react`, #83):** Renders only the themed, contained content box (`[data-sprout-unframed]` > `[data-sprout-content]` > `[data-sprout-root]`) without the frame border, label header, or body padding, so hosts can embed cards in their own chrome without overriding internal class names. `<SproutStaticView framed={false}>` / `<SproutFallbackView framed={false}>` now render the same box (previously a bare fragment without theme variables or the `[data-sprout-content]` containment wall), and also keep `status` / `footer` rows as unstyled siblings.
+- **Opt-in stable node ids in the DOM (`@sprout-build/react`, #82):** `<SproutView nodeIds>` / `<SproutStaticView nodeIds>` (and `renderStaticTree(..., { nodeIds: true })`) write each HTML/SVG element's stable VNode id to `data-sprout-node`. New helpers `findSproutNode(container, nodeId)`, `getSproutNodeId(element)`, and `SPROUT_NODE_ATTR` are exported from `@sprout-build/react` and `/view`.
 
 ## [0.0.3] - 2026-12-15
 

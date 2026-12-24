@@ -86,6 +86,11 @@ export interface SproutStaticViewProps {
   readonly transparency?: ReactNode;
   readonly theme?: SproutTheme | "light" | "dark";
   readonly maxHeight?: string | number;
+  /**
+   * Write each HTML/SVG element's stable VNode id to the DOM as `data-sprout-node` (default
+   * `false`); resolve ids back to elements with `findSproutNode()` / `getSproutNodeId()`.
+   */
+  readonly nodeIds?: boolean;
   /** Render built-in card border/header/status/footer chrome (default `true`). When `false`, only the themed, contained content box renders (`[data-sprout-unframed]` > `[data-sprout-content]` > `[data-sprout-root]`); out-of-box host notices (`[data-sprout-notice]`) and `status`/`footer` render as unstyled siblings after `[data-sprout-content]`, so custom-framed hosts should style them as host rows outside the card content box. */
   readonly framed?: boolean;
   readonly fadeIn?: boolean;
@@ -187,6 +192,7 @@ function StaticTreeBody({
     options.linksHeld,
     options.scopePrefix,
     options.dropAuthorStyle,
+    options.nodeIds,
     options.allowedImageOrigins,
     options.pendingNodeIds,
     options.stagePendingNodeIds,

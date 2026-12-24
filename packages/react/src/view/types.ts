@@ -101,6 +101,12 @@ export interface SproutViewProps {
    * confirm) still render as unstyled siblings after the content box when they have something to show.
    */
   readonly framed?: boolean;
+  /**
+   * Opt in to writing each HTML/SVG element's stable VNode id (key path such as `n0:r:n2:k_42`,
+   * unchanged across re-renders and reloads of the same source) to the DOM as `data-sprout-node`.
+   * Resolve ids with `findSproutNode(container, id)` / `getSproutNodeId(element)`. Default `false`.
+   */
+  readonly nodeIds?: boolean;
   readonly className?: string;
   readonly style?: CSSProperties;
   readonly confirmIrreversibleStage?: boolean;

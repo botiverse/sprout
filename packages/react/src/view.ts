@@ -4,6 +4,7 @@
  */
 export { SproutView } from "./SproutView.js";
 export type { SproutCoreModule, SproutViewHandle, SproutViewProps } from "./SproutView.js";
+export { SPROUT_NODE_ATTR, findSproutNode, getSproutNodeId } from "./domIds.js";
 export {
   DefaultHostChrome,
   DefaultInlineConflict,

@@ -77,6 +77,14 @@ export interface SproutViewProps {
   readonly fallbackText?: string;
   readonly pool?: SandboxPool | null;
   readonly chatContext?: string | null;
+  /**
+   * Live JSON data for guest code, read via `useHostData()` (or `host.data`). Changes re-render the
+   * card in place (local state kept) without recompiling `source`; values are compared by their
+   * serialized JSON, so a new object with equal content is free. Bounded by its own limit
+   * (`SPROUT_WORKLOAD_LIMITS.maxHostDataChars`, 1 MiB of JSON by default), separate from the source
+   * budget; oversized or unserializable values are dropped with a `RESOURCE_BLOCKED` diagnostic.
+   */
+  readonly hostData?: unknown;
   readonly online?: boolean;
   readonly readOnly?: boolean;
   readonly reducedMotion?: boolean;
@@ -286,6 +294,9 @@ export interface ViewMutableRefs {
   readonly lastSyncedSnapshotRef: MutableRefObject<ViewerSnapshot | undefined>;
   readonly lastSyncedColorSchemeRef: MutableRefObject<"light" | "dark">;
   readonly lastSyncedChatContextRef: MutableRefObject<string | null>;
+  /** Latest `hostData` prop (read when creating a runtime). */
+  readonly hostDataRef: MutableRefObject<unknown>;
+  readonly lastSyncedHostDataRef: MutableRefObject<unknown>;
   readonly lastSyncedReducedMotionRef: MutableRefObject<boolean>;
   readonly rejectedInDispatchRef: MutableRefObject<boolean>;
   readonly computedFallbackRef: MutableRefObject<string>;

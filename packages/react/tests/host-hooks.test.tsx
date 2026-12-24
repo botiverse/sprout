@@ -229,4 +229,55 @@ describe("@sprout-build/react host hooks", () => {
       expect(findSproutElement(el, "hero")?.tagName).toBe("P");
     }
   });
+
+  it("hostData feeds live JSON to useHostData() and re-renders in place without recompiling", async () => {
+    const src = `
+      export default function Board() {
+        const data = useHostData();
+        const [n, setN] = useState(0);
+        return (
+          <div>
+            <ul>{(data ? data.rows : []).map((r) => <li key={r.id}>{r.label}</li>)}</ul>
+            <button data-testid="inc" onClick={() => setN(n + 1)}>n={n}</button>
+          </div>
+        );
+      }
+    `;
+    const { root, el } = mount();
+    const updates: number[] = [];
+    const render = async (hostData: unknown) => {
+      await act(async () => {
+        root.render(
+          <SproutView
+            messageId="m_host_data"
+            source={src}
+            actor={AUTHOR}
+            components={TEST_COMPONENTS}
+            hydrateMode="eager"
+            loadCore={async () => sproutCore}
+            hostData={hostData}
+            onFrame={(f) => updates.push(f.revision)}
+          />,
+        );
+      });
+      await flushMicrotasks();
+    };
+    await render({ rows: [{ id: "a", label: "Alpha" }] });
+    expect([...el.querySelectorAll("li")].map((li) => li.textContent)).toEqual(["Alpha"]);
+
+    await act(async () => {
+      (el.querySelector("button") as HTMLButtonElement).click();
+    });
+    await flushMicrotasks();
+    expect(el.querySelector("button")?.textContent).toBe("n=1");
+
+    await render({ rows: [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }] });
+    expect([...el.querySelectorAll("li")].map((li) => li.textContent)).toEqual(["Alpha", "Beta"]);
+    expect(el.querySelector("button")?.textContent).toBe("n=1");
+
+    // A new object with equal JSON does not produce a new frame.
+    const before = updates.length;
+    await render({ rows: [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }] });
+    expect(updates.length).toBe(before);
+  });
 });

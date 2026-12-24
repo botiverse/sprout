@@ -18,6 +18,7 @@ import type { SandboxPool } from "../pool.js";
 import type { ResourcePolicy } from "../resources.js";
 import type { Sandbox } from "../sandbox.js";
 import type { Diagnostic, ResolveResource } from "../types.js";
+import { SPROUT_WORKLOAD_LIMITS } from "../limits.js";
 import type { V2SurfaceFrame } from "../vnodeSanitize.js";
 import {
   DEFAULT_MAX_DRAFTS_PER_DISPATCH,
@@ -110,6 +111,10 @@ export interface RuntimeState {
   projection: OptimisticProjection;
 
   chatContext: string | null;
+  /** Serialized host data JSON (`null` when unset or rejected). */
+  hostDataJson: string | null;
+  readonly maxHostDataChars: number;
+  deferredHostDataPending: boolean;
   reducedMotion: boolean;
   colorScheme: "light" | "dark";
   usesColorScheme: boolean;
@@ -146,6 +151,11 @@ export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState 
     }
   }
   let localOpCounter = 0;
+  const maxHostDataChars =
+    typeof options.maxHostDataChars === "number" && options.maxHostDataChars > 0
+      ? options.maxHostDataChars
+      : SPROUT_WORKLOAD_LIMITS.maxHostDataChars;
+  const initialHostData = serializeHostData(options.hostData, maxHostDataChars);
   const currentDeclaration: SproutDeclaration = { shared: {} };
   const confirmedSnapshot = options.snapshot ?? emptySnapshot();
   const pendingOps: LocalPendingOp[] = [];
@@ -236,6 +246,9 @@ export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState 
     projection,
 
     chatContext: options.chatContext ?? null,
+    hostDataJson: initialHostData.json,
+    maxHostDataChars,
+    deferredHostDataPending: false,
     reducedMotion: options.reducedMotion === true,
     colorScheme: options.colorScheme ?? "light",
     usesColorScheme: false,
@@ -248,7 +261,7 @@ export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState 
     hostRevision: 0,
 
     compileDiagnostics: [],
-    pendingDiagnostics: [],
+    pendingDiagnostics: initialHostData.error ? [{ code: "RESOURCE_BLOCKED", message: initialHostData.error }] : [],
     sharedOpsInDispatch: 0,
     rateLimitedInDispatch: false,
     openLinksInDispatch: 0,
@@ -266,6 +279,28 @@ export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState 
 
 export function isRuntimeHydrated(s: RuntimeState): boolean {
   return s.pool ? s.pool.has(s.poolKey) && s.isHydrated : s.standaloneSandbox !== null && s.isHydrated;
+}
+
+/**
+ * Serializes host data for the guest: JSON only, bounded by `max` chars (separate from the source
+ * budget). `undefined`/`null` clear it; unserializable or oversized values are rejected (`json: null`).
+ */
+export function serializeHostData(
+  value: unknown,
+  max: number,
+): { readonly json: string | null; readonly error?: string } {
+  if (value === undefined || value === null) return { json: null };
+  let json: string | undefined;
+  try {
+    json = JSON.stringify(value);
+  } catch (err) {
+    return { json: null, error: `hostData is not JSON-serializable (${err instanceof Error ? err.message : String(err)})` };
+  }
+  if (json === undefined) return { json: null, error: "hostData is not JSON-serializable" };
+  if (json.length > max) {
+    return { json: null, error: `hostData exceeds ${max} serialized JSON characters (${json.length})` };
+  }
+  return { json };
 }
 
 export function pushDiag(s: RuntimeState, code: Diagnostic["code"], message: string): void {

@@ -51,6 +51,26 @@ fromDomId(container, element.id);      // "email"
 
 Frames and static snapshots carry the runtime prefix as `idScope` so the author id is recovered exactly (snapshots saved by older versions fall back to stripping the default `spv2_<n>_` prefix).
 
+### Live host data (`hostData` + `useHostData()`)
+
+Pass live page data as JSON instead of splicing it into `source`:
+
+```tsx
+<SproutView source={agentJsx} hostData={{ streams, since, decisions }} />
+```
+
+```jsx
+// agent-authored card
+export default function Board() {
+  const data = useHostData(); // deep-frozen JSON, or null when unset
+  return <ul>{data.streams.prs.items.map((pr) => <li key={pr._key}>{pr.title}</li>)}</ul>;
+}
+```
+
+- Changing `hostData` re-renders the card in place (local `useState` survives); the source is not recompiled. Values are compared by serialized JSON, so passing a new object with equal content does nothing.
+- `host.data` returns the same value from a getter, for helper code outside components (read it during render, not at module top level, to see updates).
+- Size is bounded separately from the 512 KB source budget: `SPROUT_WORKLOAD_LIMITS.maxHostDataChars` (1 MiB of serialized JSON; `SproutRuntime` option `maxHostDataChars`). Oversized or unserializable values are dropped (the guest sees `null`) with a `RESOURCE_BLOCKED` diagnostic.
+
 ## Peer Dependencies
 
 - `react` `^19`

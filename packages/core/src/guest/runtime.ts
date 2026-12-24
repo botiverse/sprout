@@ -81,6 +81,7 @@ export function installGuestRuntime(
     textLimitNoted: false,
     handlerLimitNoted: false,
     chatContext: null,
+    hostData: null,
     motionReduced: false,
     colorScheme: "light",
     loading: 0,
@@ -199,6 +200,28 @@ export function installGuestRuntime(
     const next = typeof value === "string" ? p.strSlice(value, 0, GUEST_LIMITS.CHAT_TEXT_MAX) : null;
     if (next === state.chatContext) return "";
     state.chatContext = next;
+    state.cur = null;
+    state.dirty = false;
+    return state.root ? helpers.safeJsonStringify(renderer.renderTree()) : "";
+  });
+
+  // Fresh `JSON.parse` output: acyclic plain objects/arrays only.
+  function deepFreeze(v: any): any {
+    if (v !== null && typeof v === "object") {
+      p.freeze(v);
+      const ks = p.ownKeys(v);
+      for (let i = 0; i < ks.length; i++) deepFreeze(v[ks[i]!]);
+    }
+    return v;
+  }
+
+  // Host-side `SproutRuntime.setHostData` dedups and size-checks; every call here is a real change.
+  entry(GUEST_ENTRY.SET_HOST_DATA, (json: any) => {
+    state.hostData = typeof json === "string" ? deepFreeze(p.jsonParse(json)) : null;
+    // `memo()` components may read host data via `useHostData()` / `host.data` without a prop change.
+    p.mapForEach(state.instances, (inst) => {
+      inst.memoResult = undefined;
+    });
     state.cur = null;
     state.dirty = false;
     return state.root ? helpers.safeJsonStringify(renderer.renderTree()) : "";
@@ -356,6 +379,10 @@ export function installGuestRuntime(
 
   // ---- frozen host API ------------------------------------------------------
   const hostApi = p.freeze({
+    /** Current host data (deep-frozen JSON or `null`); read during render for live values. */
+    get data(): any {
+      return state.hostData;
+    },
     chat: p.freeze({
       draft: (text: any): void => {
         if (state.origin !== "event") {

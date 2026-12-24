@@ -446,6 +446,12 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
         "setChatContext",
       );
     },
+    setHostData(json) {
+      return parseOptionalFrame(
+        callEntry(GUEST_ENTRY.SET_HOST_DATA, [json === null ? 0 : json], true),
+        "setHostData",
+      );
+    },
     setReducedMotion(reduce) {
       return parseOptionalFrame(
         callEntry(GUEST_ENTRY.SET_MOTION, [reduce ? 1 : 0], true),

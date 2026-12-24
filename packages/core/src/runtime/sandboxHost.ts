@@ -130,6 +130,7 @@ export function createFreshSandbox(s: RuntimeState): Sandbox {
   if (Object.keys(s.virtualModules).length > 0) sb.registerVirtualModules(s.virtualModules);
   if (Object.keys(s.registeredModules).length > 0) sb.registerModules(s.registeredModules);
   if (s.chatContext !== null) sb.setChatContext(s.chatContext);
+  if (s.hostDataJson !== null) sb.setHostData(s.hostDataJson);
   if (s.reducedMotion) sb.setReducedMotion(true);
   if (s.colorScheme !== "light") sb.setColorScheme(s.colorScheme);
   sb.setSharedV2(buildGuestSharedPayloadJson(s), false);
@@ -332,11 +333,14 @@ export function withActiveSandbox<T>(
           s.compiledCode
         ) {
           s.deferredEnvSyncPending = false;
+          const syncHostData = s.deferredHostDataPending;
+          s.deferredHostDataPending = false;
           runGuardedRender(s, (sandbox) => {
+            const f0 = syncHostData ? sandbox.setHostData(s.hostDataJson) : null;
             const f1 = sandbox.setChatContext(s.chatContext);
             const f2 = sandbox.setReducedMotion(s.reducedMotion);
             const f3 = sandbox.setColorScheme(s.colorScheme);
-            return f3 ?? f2 ?? f1;
+            return f3 ?? f2 ?? f1 ?? f0;
           });
         }
         if (

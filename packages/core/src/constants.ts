@@ -28,6 +28,7 @@ export const GUEST_ENTRY = {
   REGISTER_MODULES: "__registerModules",
   REGISTER_VIRTUAL_MODULES: "__registerVirtualModules",
   SET_CHAT_CONTEXT: "__setChatContext",
+  SET_HOST_DATA: "__setHostData",
   SET_MOTION: "__setMotion",
   SET_COLOR_SCHEME: "__setColorScheme",
   SET_SHARED_V2: "__setSharedV2",

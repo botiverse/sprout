@@ -87,6 +87,13 @@ export interface SproutRuntimeOptions {
   scopeId?: string;
   callbacks?: SproutRuntimeCallbacks;
   chatContext?: string | null;
+  /**
+   * Host-provided JSON data readable by guest code via `useHostData()` / `host.data` (default
+   * `null`). Update with `setHostData()`: changes re-render without recompiling the source.
+   */
+  hostData?: unknown;
+  /** Max serialized JSON chars accepted for `hostData` (default `SPROUT_WORKLOAD_LIMITS.maxHostDataChars`). */
+  maxHostDataChars?: number;
   reducedMotion?: boolean;
   colorScheme?: "light" | "dark";
   /** Per-card isolated `QuickJSRuntime` (default `true`). */

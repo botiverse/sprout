@@ -247,6 +247,11 @@ export function createHooksModule(
     return state.chatContext;
   }
 
+  function useHostData(): any {
+    if (!state.cur) throw new p.ErrorC("Hooks can only be called inside a component");
+    return state.hostData;
+  }
+
   function useReducedMotion(): boolean {
     if (!state.cur) throw new p.ErrorC("Hooks can only be called inside a component");
     return state.motionReduced;
@@ -339,6 +344,7 @@ export function createHooksModule(
     hooks: {
       useState,
       useChatContext,
+      useHostData,
       useReducer,
       useMemo,
       useCallback,

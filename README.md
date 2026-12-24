@@ -66,13 +66,14 @@ import { SproutStaticView } from "@sprout-build/react/static";
 
 ## Sandbox Host API
 
-Inside agent-authored JSX, React hooks (`useState`, `useEffect`, `useMemo`, `useRef`, `useReducer`, `useCallback`, `useShared`, `useChatContext`, `useReducedMotion`, `useColorScheme`) and the frozen `host` global are available without imports:
+Inside agent-authored JSX, React hooks (`useState`, `useEffect`, `useMemo`, `useRef`, `useReducer`, `useCallback`, `useShared`, `useChatContext`, `useHostData`, `useReducedMotion`, `useColorScheme`) and the frozen `host` global are available without imports:
 
 - `export const shared = { ... }` — declarative shared state (`field`, `perUser`, `set`, `list`, `counter`, `stage`) extracted statically at the file header
 - `export const wake = [...]` — explicit agent wake rules (default: quiet)
 - `useShared(name)` — read viewer-projected shared state and emit typed operations inside user event handlers
 - `host.chat.draft(text)` — fill the host composer so the reader can review/edit before sending
 - `host.openLink(url)` — ask the host to open an `http(s)` URL
+- `useHostData()` / `host.data` — read-only (deep-frozen) JSON the host passes as `<SproutView hostData={...}>`; host updates re-render the card in place without recompiling (`host.data` is the same value as a plain getter, for helper modules that read it during render)
 
 Strict origin enforcement ensures only real user event handlers can trigger `host.*` or `useShared` writes; render, module, effect, and timer bodies can only update local state. See [`docs/allowlist.md`](docs/allowlist.md) for the full public HTML/CSS/SVG allowlist and host-owned UI boundaries.
 

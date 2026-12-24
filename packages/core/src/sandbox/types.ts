@@ -107,6 +107,8 @@ export interface Sandbox {
   registerModules(modules: Readonly<Record<string, string>>): void;
   registerVirtualModules(modules: Readonly<Record<string, readonly string[]>>): void;
   setChatContext(text: string | null): RawGuestFrame | null;
+  /** Replaces guest host data with parsed `json` (or `null`) and re-renders when loaded. */
+  setHostData(json: string | null): RawGuestFrame | null;
   setReducedMotion(reduce: boolean): RawGuestFrame | null;
   setColorScheme(scheme: "light" | "dark"): RawGuestFrame | null;
   /** V2 viewer-projected + optimistic shared state sync (JSON payload). */

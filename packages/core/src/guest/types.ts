@@ -203,6 +203,8 @@ export interface GuestState {
   textLimitNoted: boolean;
   handlerLimitNoted: boolean;
   chatContext: string | null;
+  /** Deep-frozen host-provided JSON (`useHostData()` / `host.data`), `null` when unset. */
+  hostData: any;
   motionReduced: boolean;
   colorScheme: "light" | "dark";
   loading: number;

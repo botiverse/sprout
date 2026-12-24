@@ -77,6 +77,14 @@ export interface SproutViewProps {
   readonly fallbackText?: string;
   readonly pool?: SandboxPool | null;
   readonly chatContext?: string | null;
+  /**
+   * Live JSON data for guest code, read via `useHostData()` (or `host.data`). Changes re-render the
+   * card in place (local state kept) without recompiling `source`; values are compared by their
+   * serialized JSON, so a new object with equal content is free. Bounded by its own limit
+   * (`SPROUT_WORKLOAD_LIMITS.maxHostDataChars`, 1 MiB of JSON by default), separate from the source
+   * budget; oversized or unserializable values are dropped with a `RESOURCE_BLOCKED` diagnostic.
+   */
+  readonly hostData?: unknown;
   readonly online?: boolean;
   readonly readOnly?: boolean;
   readonly reducedMotion?: boolean;
@@ -93,6 +101,20 @@ export interface SproutViewProps {
   readonly label?: ReactNode;
   readonly footer?: ReactNode;
   readonly maxHeight?: string | number;
+  /**
+   * Render the built-in card frame chrome (border, padding, label header) around the content
+   * (default `true`). With `framed={false}` only the content box (`[data-sprout-unframed]` >
+   * `[data-sprout-content]` > `[data-sprout-root]`) is rendered, still themed and contained, so a
+   * host can draw its own card around it. Host status/footer rows (pending, conflicts, undo, stage
+   * confirm) still render as unstyled siblings after the content box when they have something to show.
+   */
+  readonly framed?: boolean;
+  /**
+   * Opt in to writing each HTML/SVG element's stable VNode id (key path such as `n0:r:n2:k_42`,
+   * unchanged across re-renders and reloads of the same source) to the DOM as `data-sprout-node`.
+   * Resolve ids with `findSproutNode(container, id)` / `getSproutNodeId(element)`. Default `false`.
+   */
+  readonly nodeIds?: boolean;
   readonly className?: string;
   readonly style?: CSSProperties;
   readonly confirmIrreversibleStage?: boolean;
@@ -126,8 +148,14 @@ export interface SproutViewProps {
   readonly manifest?: HostManifest;
   /** Optional Multi-CDN / virtual module resolution policy for sandboxed `import`s. */
   readonly modulePolicy?: ModulePolicy;
-  /** Optional host handler for guest `host.invoke(action, params)` requests. */
-  readonly onHostAction?: (action: string, params: unknown) => void;
+  /**
+   * Optional host handler for guest `host.invoke(action, params)` requests (called only from user
+   * events, after `manifest` validation and per-event rate limits). Its return value, or the
+   * settled value of a returned promise, resolves the guest's `await host.invoke(...)` as
+   * `{ ok: true, value }` (JSON, <= 64 KiB); a throw/rejection resolves `{ ok: false, error }`.
+   * Returning nothing keeps fire-and-forget behavior.
+   */
+  readonly onHostAction?: (action: string, params: unknown) => unknown;
   readonly onSharedOp?: (
     wireOp: SharedOpRequest,
     meta: LocalOpMeta,
@@ -272,6 +300,9 @@ export interface ViewMutableRefs {
   readonly lastSyncedSnapshotRef: MutableRefObject<ViewerSnapshot | undefined>;
   readonly lastSyncedColorSchemeRef: MutableRefObject<"light" | "dark">;
   readonly lastSyncedChatContextRef: MutableRefObject<string | null>;
+  /** Latest `hostData` prop (read when creating a runtime). */
+  readonly hostDataRef: MutableRefObject<unknown>;
+  readonly lastSyncedHostDataRef: MutableRefObject<unknown>;
   readonly lastSyncedReducedMotionRef: MutableRefObject<boolean>;
   readonly rejectedInDispatchRef: MutableRefObject<boolean>;
   readonly computedFallbackRef: MutableRefObject<string>;

@@ -88,6 +88,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     fallbackText,
     pool,
     chatContext = null,
+    hostData,
     online = true,
     readOnly = false,
     reducedMotion = false,
@@ -102,6 +103,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     label,
     footer,
     maxHeight,
+    framed = true,
+    nodeIds = false,
     className,
     style,
     confirmIrreversibleStage = true,
@@ -304,6 +307,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     safeSnapshotProp,
     resolvedScheme,
     chatContext,
+    hostData,
     reducedMotion,
     actor,
     initialSlowPaused: isSlowPausedView,
@@ -330,6 +334,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     safeSnapshotProp,
     resolvedScheme,
     chatContext,
+    hostData,
     reducedMotion,
     initialSnapshot,
     actor,
@@ -423,6 +428,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     safeSnapshotProp,
     resolvedScheme,
     chatContext,
+    hostData,
     reducedMotion,
     effectiveReadOnly,
     slowResetKey,
@@ -552,6 +558,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             stageBadge={stageBadge}
             theme={theme}
             maxHeight={maxHeight}
+            framed={framed}
             reducedMotion={reducedMotion}
             footer={combinedFooter}
             className={className}
@@ -576,6 +583,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           stageBadge={stageBadge}
           theme={theme}
           maxHeight={maxHeight}
+          framed={framed}
           reducedMotion={reducedMotion}
           footer={combinedFooter}
           className={className}
@@ -629,6 +637,8 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         footer={combinedFooter}
         theme={theme}
         maxHeight={maxHeight}
+        framed={framed}
+        nodeIds={nodeIds}
         fadeIn={refs.didFadeRef.current}
         errorResetKey={`${cardIdentityKey}:${effectiveFrame?.revision ?? 0}`}
         slowCardMs={slowCardMs}

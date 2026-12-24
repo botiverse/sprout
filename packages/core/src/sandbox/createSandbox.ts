@@ -17,6 +17,7 @@ import {
   ERROR_DESCRIBE_WALL_MS,
   MAX_ERROR_MESSAGE_CHARS,
   MAX_ERROR_STACK_CHARS,
+  MAX_PENDING_JOBS_PER_DRAIN,
   STARTUP_INTERRUPT_TICKS,
   STARTUP_WALL_MS,
   SandboxError,
@@ -308,7 +309,8 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
       } catch {
         params = {};
       }
-      callbacks.onHostInvoke?.(action, params);
+      const accepted = callbacks.onHostInvoke?.(action, params);
+      return typeof accepted === "number" ? ctx.newNumber(accepted) : ctx.newString(accepted ?? "");
     });
     bindFn(HOST_BRIDGE_GLOBAL.END_EVENT, (stopHandle, preventHandle) => {
       const stoppedPropagation = stopHandle ? ctx.getNumber(stopHandle) === 1 : false;
@@ -427,6 +429,35 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
   const parseOptionalFrame = (raw: string, label: string): RawGuestFrame | null =>
     raw ? validateGuestFrame(parseJsonSafe(raw, label)) : null;
 
+  // Runs queued QuickJS promise jobs (guest code resuming after `await`, e.g. a settled
+  // `host.invoke()`) under the normal CPU/memory budget, then renders if they changed state.
+  // No entry is armed and guest origin is "none", so resumed code cannot call privileged `host.*`.
+  const drainJobs = (): RawGuestFrame | null => {
+    if (disposed || !rt.hasPendingJob()) return null;
+    const run = runWithBudget(() => rt.executePendingJobs(MAX_PENDING_JOBS_PER_DRAIN));
+    const res = run.value;
+    if (res.error) {
+      const sameContext = (res.error as { context?: unknown }).context === ctx;
+      const desc = sameContext
+        ? describeErrorSafe(res.error)
+        : (res.error.dispose(), { message: "Guest async job failed" });
+      const isMemoryErr = run.reason === SANDBOX_INTERRUPT_REASON.MEMORY || /Memory limit exceeded|out of memory/i.test(desc.message);
+      if (run.interrupted || isMemoryErr) {
+        throw new SandboxError(
+          isMemoryErr ? `Memory limit exceeded (${memoryLimit} bytes)` : `CPU limit exceeded (${maxInterruptTicks} ticks)`,
+          true,
+          undefined,
+          desc.stack,
+          isMemoryErr ? SANDBOX_INTERRUPT_REASON.MEMORY : SANDBOX_INTERRUPT_REASON.CPU,
+        );
+      }
+      callbacks.onLog("error", desc.message);
+    } else {
+      res.dispose();
+    }
+    return parseOptionalFrame(callEntry(GUEST_ENTRY.FLUSH, [], true), "flush");
+  };
+
   return {
     defineComponents(names) {
       callEntry(GUEST_ENTRY.DEFINE_HOSTS, [JSON.stringify(names)]);
@@ -444,6 +475,12 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
       return parseOptionalFrame(
         callEntry(GUEST_ENTRY.SET_CHAT_CONTEXT, [text === null ? 0 : text], true),
         "setChatContext",
+      );
+    },
+    setHostData(json) {
+      return parseOptionalFrame(
+        callEntry(GUEST_ENTRY.SET_HOST_DATA, [json === null ? 0 : json], true),
+        "setHostData",
       );
     },
     setReducedMotion(reduce) {
@@ -471,7 +508,7 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
       return validateGuestFrame(parseJsonSafe(callEntry(GUEST_ENTRY.RENDER, [], true), "render"));
     },
     dispatch(handlerId, args, requireTrusted = false) {
-      return parseOptionalFrame(
+      const frame = parseOptionalFrame(
         callEntry(
           GUEST_ENTRY.DISPATCH,
           [handlerId, JSON.stringify(args), requireTrusted ? 1 : 0],
@@ -479,6 +516,12 @@ export function createSandbox(callbacks: SandboxCallbacks, opts: SandboxOptions 
         ),
         "dispatch",
       );
+      // Async handlers: settle already-resolved awaits (e.g. a rejected `host.invoke()`) now.
+      return drainJobs() ?? frame;
+    },
+    settleInvoke(id, resultJson) {
+      callEntry(GUEST_ENTRY.SETTLE_INVOKE, [id, resultJson]);
+      return drainJobs();
     },
     tick(nowMs) {
       return validateTickOutput(parseJsonSafe(callEntry(GUEST_ENTRY.TICK, [nowMs], true), "tick"));

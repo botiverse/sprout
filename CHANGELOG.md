@@ -2,6 +2,21 @@
 
 All notable changes to Sprout are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`framed={false}` on `<SproutView>` (`@sprout-build/react`, #83):** Renders only the themed, contained content box (`[data-sprout-unframed]` > `[data-sprout-content]` > `[data-sprout-root]`) without the frame border, label header, or body padding, so hosts can embed cards in their own chrome without overriding internal class names. `<SproutStaticView framed={false}>` / `<SproutFallbackView framed={false}>` now render the same box (previously a bare fragment without theme variables or the `[data-sprout-content]` containment wall), and also keep `status` / `footer` rows as unstyled siblings.
+- **Opt-in stable node ids in the DOM (`@sprout-build/react`, #82):** `<SproutView nodeIds>` / `<SproutStaticView nodeIds>` (and `renderStaticTree(..., { nodeIds: true })`) write each HTML/SVG element's stable VNode id to `data-sprout-node`. New helpers `findSproutNode(container, nodeId)`, `getSproutNodeId(element)`, and `SPROUT_NODE_ATTR` are exported from `@sprout-build/react` and `/view`.
+- **Stable author-id mapping (`@sprout-build/react`, `@sprout-build/core`, `@sprout-build/protocol`, #85):** Elements with an author-written `id` now also render `data-sprout-id="<author id>"` next to the scoped DOM `id`. New helpers `findSproutElement(container, authorId)`, `getSproutAuthorId(element)`, `toDomId(container, authorId)`, `fromDomId(container, domId)`, and `SPROUT_ID_ATTR` (from `@sprout-build/react` and `/view`). `V2SurfaceFrame` and `StaticTreeSnapshot` gain an optional `idScope` (the runtime's author-id prefix, propagated by `toStaticTreeSnapshot`) so renderers recover author ids exactly.
+- **Live host data (`@sprout-build/core`, `@sprout-build/react`, #81):** New `<SproutView hostData={json}>` prop (and `SproutRuntime` option `hostData` / method `setHostData(value)`) feeds JSON to guest code, read via the new global hook `useHostData()` or the `host.data` getter (deep-frozen). Changes re-render in place without recompiling (compared by serialized JSON; `memo()` components are refreshed too). Bounded by its own limit `SPROUT_WORKLOAD_LIMITS.maxHostDataChars` (1 MiB, overridable via `maxHostDataChars`), separate from the source budget; rejected values clear the data and emit a `RESOURCE_BLOCKED` diagnostic.
+- **Awaitable host actions (`@sprout-build/core`, `@sprout-build/react`, #84):** `host.invoke(action, params)` now returns a promise resolving to `{ ok: true, value }` or `{ ok: false, error }`. `onHostAction` (React prop and `SproutRuntimeCallbacks`) may return a value or a promise; its JSON result (<= 64 KiB) is delivered to the awaiting guest code, and throws/rejections become `{ ok: false, error }`. Manifest validation and per-event rate limits are unchanged; rejected calls resolve `{ ok: false }` instead of being silently dropped. New `SproutRuntimeCallbacks.onAsyncFrame(frame)` delivers the re-render after guest code resumes. Existing fire-and-forget usage is unaffected.
+
+### Changed
+- **Guest promise jobs now run (`@sprout-build/core`, #84):** QuickJS pending jobs (guest `await` continuations) are drained under the normal CPU/memory budget after each user event dispatch and after a host action result is delivered, then the card re-renders if state changed. Previously `async` event handlers never resumed after their first `await`. Resumed code runs with no privileged origin (`host.*` and `useShared` writes stay limited to the synchronous part of user event handlers).
+
+### Documentation
+- **Host CSS ordering (`@sprout-build/react`, #86):** Documented Sprout's existing cascade layers (`sprout-host` base defaults, `sprout-guest` card styles, unlayered frame chrome) and how hosts must order or scope global resets (`@layer reset, base, sprout-host, sprout-guest;`, or `:where(...):not(:where([data-sprout-root] *))`). Sprout's CSS is unchanged: unlayered host rules beat any layered CSS, so no Sprout-side layer can win over them, and un-layering card CSS would break hosts that rely on today's ordering.
+
 ## [0.0.3] - 2026-12-15
 
 ### Fixed

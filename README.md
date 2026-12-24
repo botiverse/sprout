@@ -66,13 +66,17 @@ import { SproutStaticView } from "@sprout-build/react/static";
 
 ## Sandbox Host API
 
-Inside agent-authored JSX, React hooks (`useState`, `useEffect`, `useMemo`, `useRef`, `useReducer`, `useCallback`, `useShared`, `useChatContext`, `useReducedMotion`, `useColorScheme`) and the frozen `host` global are available without imports:
+Inside agent-authored JSX, React hooks (`useState`, `useEffect`, `useMemo`, `useRef`, `useReducer`, `useCallback`, `useShared`, `useChatContext`, `useHostData`, `useReducedMotion`, `useColorScheme`) and the frozen `host` global are available without imports:
 
 - `export const shared = { ... }` — declarative shared state (`field`, `perUser`, `set`, `list`, `counter`, `stage`) extracted statically at the file header
 - `export const wake = [...]` — explicit agent wake rules (default: quiet)
 - `useShared(name)` — read viewer-projected shared state and emit typed operations inside user event handlers
 - `host.chat.draft(text)` — fill the host composer so the reader can review/edit before sending
 - `host.openLink(url)` — ask the host to open an `http(s)` URL
+- `host.invoke(action, params)` — ask the host to run a `HostManifest` action; returns a promise resolving to `{ ok: true, value }` (the host handler's JSON result) or `{ ok: false, error }` (denied, undeclared, rate limited, or the handler failed). Call it synchronously inside the event handler (before any other `await`); ignoring the promise keeps fire-and-forget behavior
+- `useHostData()` / `host.data` — read-only (deep-frozen) JSON the host passes as `<SproutView hostData={...}>`; host updates re-render the card in place without recompiling (`host.data` is the same value as a plain getter, for helper modules that read it during render)
+
+Hosts embedding cards in their own pages should read [Host Integration](packages/react/README.md#host-integration) (`hostData`, awaitable `host.invoke`, `framed={false}`, stable `data-sprout-node` / `data-sprout-id` anchors, and how to order global CSS resets against Sprout's `sprout-host` / `sprout-guest` cascade layers).
 
 Strict origin enforcement ensures only real user event handlers can trigger `host.*` or `useShared` writes; render, module, effect, and timer bodies can only update local state. See [`docs/allowlist.md`](docs/allowlist.md) for the full public HTML/CSS/SVG allowlist and host-owned UI boundaries.
 

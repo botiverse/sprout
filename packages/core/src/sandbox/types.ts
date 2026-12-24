@@ -71,7 +71,11 @@ export interface SandboxCallbacks {
   onDraft(text: string): void;
   onOpenLink(url: string): void;
   /** Generic host action bridge (`host.invoke(action, params)`) for Reverse Host Manifests. */
-  onHostInvoke?(action: string, params: unknown): void;
+  /**
+   * Guest `host.invoke(action, params)` from a user event. Return a positive invocation id to
+   * accept (later delivered with `settleInvoke`), or a rejection reason string.
+   */
+  onHostInvoke?(action: string, params: unknown): number | string | void;
   /** Called immediately when a user event handler finishes, BEFORE post-handler render/effects. */
   onEndEvent?(stoppedPropagation?: boolean, defaultPrevented?: boolean): void;
   /**
@@ -107,6 +111,14 @@ export interface Sandbox {
   registerModules(modules: Readonly<Record<string, string>>): void;
   registerVirtualModules(modules: Readonly<Record<string, readonly string[]>>): void;
   setChatContext(text: string | null): RawGuestFrame | null;
+  /** Replaces guest host data with parsed `json` (or `null`) and re-renders when loaded. */
+  setHostData(json: string | null): RawGuestFrame | null;
+  /**
+   * Resolves the guest promise of accepted invocation `id` with `resultJson`
+   * (`{"ok":true,"value":…}` / `{"ok":false,"error":"…"}`), resumes awaiting guest code, and
+   * returns a frame when that changed state.
+   */
+  settleInvoke(id: number, resultJson: string): RawGuestFrame | null;
   setReducedMotion(reduce: boolean): RawGuestFrame | null;
   setColorScheme(scheme: "light" | "dark"): RawGuestFrame | null;
   /** V2 viewer-projected + optimistic shared state sync (JSON payload). */
@@ -135,6 +147,8 @@ export const DEFAULT_MEMORY_LIMIT = SPROUT_WORKLOAD_LIMITS.defaultMemoryBytes;
 export const DEFAULT_MAX_STACK = SPROUT_WORKLOAD_LIMITS.defaultMaxStackBytes;
 export const DEFAULT_MAX_INTERRUPT_TICKS = SPROUT_WORKLOAD_LIMITS.defaultInterruptTicks;
 export const STARTUP_INTERRUPT_TICKS = SPROUT_WORKLOAD_LIMITS.startupInterruptTicks;
+/** Max QuickJS promise jobs run per drain (guest `await` continuations); the CPU budget still applies. */
+export const MAX_PENDING_JOBS_PER_DRAIN = 10_000;
 export const DEFAULT_BUDGET_MS = 50;
 export const DEFAULT_WALL_BACKSTOP_MS = SPROUT_WORKLOAD_LIMITS.defaultWallBackstopMs;
 export const STARTUP_WALL_MS = 2_000;

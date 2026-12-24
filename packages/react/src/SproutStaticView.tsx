@@ -22,7 +22,7 @@ import { renderStaticTree } from "./renderStaticTree.js";
 import type { RenderStaticTreeOptions } from "./renderStaticTree.js";
 import { isIme } from "./textInput.js";
 import { SproutFallbackView } from "./SproutFallbackView.js";
-import { REDUCED_MOTION_CSS, SproutErrorBoundary, SproutFrame, sproutThemeStyle } from "./SproutFrame.js";
+import { SproutFrame, sproutThemeStyle } from "./SproutFrame.js";
 import type { SproutTheme } from "./SproutFrame.js";
 import { EMPTY_COMPONENT_REGISTRY } from "./staticTypes.js";
 import type {
@@ -45,6 +45,8 @@ export interface StaticRenderableFrame {
   readonly pendingStates?: readonly string[];
   readonly pendingNodeIds?: readonly string[];
   readonly lockedStates?: readonly string[];
+  /** Runtime author-id prefix (see `V2SurfaceFrame.idScope`). */
+  readonly idScope?: string;
 }
 
 export interface SproutStaticViewProps {
@@ -86,7 +88,12 @@ export interface SproutStaticViewProps {
   readonly transparency?: ReactNode;
   readonly theme?: SproutTheme | "light" | "dark";
   readonly maxHeight?: string | number;
-  /** Render built-in card border/header/status/footer chrome (default `true`). When `false`, out-of-box host notices (`[data-sprout-notice]`) render as unstyled sibling `<div>`s after `[data-sprout-root]` so custom-framed hosts should style them as host rows outside the card content box. */
+  /**
+   * Write each HTML/SVG element's stable VNode id to the DOM as `data-sprout-node` (default
+   * `false`); resolve ids back to elements with `findSproutNode()` / `getSproutNodeId()`.
+   */
+  readonly nodeIds?: boolean;
+  /** Render built-in card border/header/status/footer chrome (default `true`). When `false`, only the themed, contained content box renders (`[data-sprout-unframed]` > `[data-sprout-content]` > `[data-sprout-root]`); out-of-box host notices (`[data-sprout-notice]`) and `status`/`footer` render as unstyled siblings after `[data-sprout-content]`, so custom-framed hosts should style them as host rows outside the card content box. */
   readonly framed?: boolean;
   readonly fadeIn?: boolean;
   readonly errorResetKey?: unknown;
@@ -187,6 +194,8 @@ function StaticTreeBody({
     options.linksHeld,
     options.scopePrefix,
     options.dropAuthorStyle,
+    options.nodeIds,
+    options.idScope,
     options.allowedImageOrigins,
     options.pendingNodeIds,
     options.stagePendingNodeIds,
@@ -470,6 +479,7 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     linksHeld,
     scopePrefix,
     dropAuthorStyle,
+    idScope: inspected.idScope,
   };
 
   useIsoLayoutEffect(() => {
@@ -531,26 +541,15 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     </SproutViewContext.Provider>
   );
 
-  if (!framed) {
-    const inner = (
-      <>
-        <SproutErrorBoundary fallbackText={props.fallbackText} locale={locale} resetKey={resetKey}>
-          {body}
-        </SproutErrorBoundary>
-        {unsupportedRow}
-      </>
-    );
-    return reducedMotion ? (
-      <div data-sprout-reduced-motion="">
-        <style href="sp-rm" precedence="sprout">{REDUCED_MOTION_CSS}</style>
-        {inner}
-      </div>
-    ) : (
-      inner
-    );
-  }
   return (
-    <SproutFrame {...props} status={statusNode} reducedMotion={reducedMotion} locale={locale} errorResetKey={resetKey}>
+    <SproutFrame
+      {...props}
+      framed={framed}
+      status={statusNode}
+      reducedMotion={reducedMotion}
+      locale={locale}
+      errorResetKey={resetKey}
+    >
       {body}
     </SproutFrame>
   );

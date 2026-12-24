@@ -1,7 +1,7 @@
 /**
  * Runtime synchronization hooks for `<SproutView>`:
  * - Source/streaming compilation + parallel Multi-CDN module prefetch + pre-activation queue replay
- * - Snapshot, colorScheme, chatContext, reducedMotion, slowPaused propagation
+ * - Snapshot, colorScheme, chatContext, hostData, reducedMotion, slowPaused propagation
  * - Guest rAF / timer tick scheduler with visibility & viewport suspension
  */
 import { useEffect } from "react";
@@ -36,6 +36,7 @@ export interface UseSourceAndTickSyncParams {
   readonly safeSnapshotProp: ViewerSnapshot | undefined;
   readonly resolvedScheme: "light" | "dark";
   readonly chatContext: string | null;
+  readonly hostData: unknown;
   readonly reducedMotion: boolean;
   readonly effectiveReadOnly: boolean;
   readonly slowResetKey: string;
@@ -55,6 +56,7 @@ export function useSourceAndTickSync(params: UseSourceAndTickSyncParams): void {
     safeSnapshotProp,
     resolvedScheme,
     chatContext,
+    hostData,
     reducedMotion,
     effectiveReadOnly,
     slowResetKey,
@@ -345,6 +347,16 @@ export function useSourceAndTickSync(params: UseSourceAndTickSyncParams): void {
     const next = rt.setChatContext(normalized);
     applyRuntimeMutationFrame(rt, next);
   }, [runtimeGen, chatContext, refs, getLiveRuntime, applyRuntimeMutationFrame]);
+
+  useEffect(() => {
+    const rt = getLiveRuntime();
+    if (runtimeGen === 0 || !rt) return;
+    if (Object.is(refs.lastSyncedHostDataRef.current, hostData)) return;
+    refs.lastSyncedHostDataRef.current = hostData;
+    // The runtime compares serialized JSON, so equal content never re-renders the guest.
+    const next = rt.setHostData(hostData);
+    applyRuntimeMutationFrame(rt, next);
+  }, [runtimeGen, hostData, refs, getLiveRuntime, applyRuntimeMutationFrame]);
 
   useEffect(() => {
     const rt = getLiveRuntime();

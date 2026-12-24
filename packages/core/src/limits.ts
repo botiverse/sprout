@@ -66,6 +66,8 @@ export interface SproutWorkloadLimits {
   readonly maxCssShapeTotalChars: number;
   /** Max expanded SVG `<use>` geometry cost (`MAX_SVG_USE_EXPANDED`). */
   readonly maxSvgUseExpanded: number;
+  /** Max serialized JSON chars of host data (`hostData` / `useHostData()`), separate from the source budget. */
+  readonly maxHostDataChars: number;
   /** Max serialized payload chars per `useShared` op envelope. */
   readonly maxSharedPayloadChars: number;
   /** Max UTF-8 bytes per CDN/mirror ES module. */
@@ -105,6 +107,7 @@ export const SPROUT_WORKLOAD_LIMITS: SproutWorkloadLimits = Object.freeze({
   maxStyleTextChars: MAX_STYLE_TEXT,
   maxCssShapeTotalChars: MAX_CSS_SHAPE_TOTAL_CHARS,
   maxSvgUseExpanded: MAX_SVG_USE_EXPANDED,
+  maxHostDataChars: 1_048_576,
   maxSharedPayloadChars: MAX_SNAPSHOT_BYTES,
   maxModuleBytes: 512_000,
   maxTotalModuleBytes: 2_097_152,

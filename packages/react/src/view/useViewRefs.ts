@@ -35,6 +35,7 @@ export interface UseViewRefsInit {
   readonly safeSnapshotProp: ViewerSnapshot | undefined;
   readonly resolvedScheme: "light" | "dark";
   readonly chatContext: string | null;
+  readonly hostData: unknown;
   readonly reducedMotion: boolean;
   readonly actor: ActorIdentity;
   readonly initialSlowPaused: boolean;
@@ -96,6 +97,8 @@ export function useViewRefs(init: UseViewRefsInit): ExtendedViewRefs {
   const lastSyncedSnapshotRef = useRef<ViewerSnapshot | undefined>(undefined);
   const lastSyncedColorSchemeRef = useRef<"light" | "dark">(init.resolvedScheme);
   const lastSyncedChatContextRef = useRef<string | null>(null);
+  const hostDataRef = useRef<unknown>(init.hostData);
+  const lastSyncedHostDataRef = useRef<unknown>(undefined);
   const lastSyncedReducedMotionRef = useRef<boolean>(false);
   const rejectedInDispatchRef = useRef(false);
   const computedFallbackRef = useRef<string>("");
@@ -141,6 +144,8 @@ export function useViewRefs(init: UseViewRefsInit): ExtendedViewRefs {
       lastSyncedSnapshotRef,
       lastSyncedColorSchemeRef,
       lastSyncedChatContextRef,
+      hostDataRef,
+      lastSyncedHostDataRef,
       lastSyncedReducedMotionRef,
       rejectedInDispatchRef,
       computedFallbackRef,
@@ -173,6 +178,7 @@ export interface SyncViewRefsParams {
   readonly safeSnapshotProp: ViewerSnapshot | undefined;
   readonly resolvedScheme: "light" | "dark";
   readonly chatContext: string | null;
+  readonly hostData: unknown;
   readonly reducedMotion: boolean;
   readonly initialSnapshot: StaticTreeSnapshot | null | undefined;
   readonly actor: ActorIdentity;
@@ -190,6 +196,7 @@ export function useSyncViewRefs(params: SyncViewRefsParams): void {
     safeSnapshotProp,
     resolvedScheme,
     chatContext,
+    hostData,
     reducedMotion,
     initialSnapshot,
     actor,
@@ -221,6 +228,7 @@ export function useSyncViewRefs(params: SyncViewRefsParams): void {
     refs.initialSnapshotPropRef.current = safeSnapshotProp;
     initialColorSchemeRef.current = resolvedScheme;
     initialChatContextRef.current = chatContext;
+    refs.hostDataRef.current = hostData;
     initialReducedMotionRef.current = reducedMotion;
     actorRef.current = actor;
     refs.cbRef.current = callbacks;

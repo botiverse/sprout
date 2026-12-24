@@ -255,7 +255,11 @@ export interface InspectedStaticFrameInput {
   readonly baseScopePrefix: string;
   /** True when the rendered VNode tree contains at least one PascalCase component missing from the active host registry. */
   readonly hasUnsupportedComponent: boolean;
+  /** Validated runtime author-id prefix (`frame.idScope` / `snapshot.idScope`), or `undefined` when absent/invalid. */
+  readonly idScope?: string;
 }
+
+const ID_SCOPE_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,15}$/;
 
 /**
  * Defensively inspects untrusted `frame`/`snapshot` props using own data descriptors only
@@ -323,6 +327,7 @@ export function inspectStaticFrameInput(
     readStr(safeFrame, "sourceHash") ||
     readStr(safeSnapshot, "sourceHash");
   const hasScopeSeed = seed.length > 0;
+  const idScope = safeFrame ? readStr(safeFrame, "idScope") : readStr(safeSnapshot, "idScope");
   const baseScopePrefix = hasScopeSeed
     ? `sp_${computeSourceHash(seed).slice(0, 12)}_${shortId}_`
     : `sp_u_${shortId}_`;
@@ -400,6 +405,7 @@ export function inspectStaticFrameInput(
     hasScopeSeed,
     baseScopePrefix,
     hasUnsupportedComponent,
+    ...(ID_SCOPE_RE.test(idScope) ? { idScope } : {}),
   };
 }
 

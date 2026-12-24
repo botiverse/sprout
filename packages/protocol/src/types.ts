@@ -523,4 +523,9 @@ export interface StaticTreeSnapshot {
   readonly messageId?: string;
   /** Optional deterministic hash of the card source that produced this snapshot (rejects stale-source cache reuse). */
   readonly sourceHash?: string;
+  /**
+   * Optional per-surface prefix the runtime sanitizer prepended to author element ids (e.g.
+   * `"spv2_1_"`); renderers strip it to expose the author's own id as `data-sprout-id`.
+   */
+  readonly idScope?: string;
 }

@@ -32,6 +32,7 @@ import type {
   StaticEventArgument,
   V2EventDispatcher,
 } from "./staticTypes.js";
+import { SPROUT_ID_ATTR, SPROUT_NODE_ATTR } from "./domIds.js";
 import { GuardedTextInput } from "./textInput.js";
 
 export interface RenderStaticTreeOptions {
@@ -56,6 +57,16 @@ export interface RenderStaticTreeOptions {
   readonly conflictFields?: Readonly<Record<string, ConflictFieldMeta>>;
   /** Called when the user edits a conflicting text field so `"Use mine"` sends live input text. */
   readonly onConflictDraftChange?: (nodeId: string, nextValue: string) => void;
+  /**
+   * Write each HTML/SVG element's stable VNode id (e.g. `n0:r:n2:k_42`) to the DOM as
+   * `data-sprout-node` (default `false`). Host-registered components are not annotated.
+   */
+  readonly nodeIds?: boolean;
+  /**
+   * Runtime author-id prefix carried by the frame/snapshot (`idScope`, e.g. `"spv2_1_"`). Elements
+   * with an author `id` get `data-sprout-id="<author id>"` next to their scoped DOM `id`.
+   */
+  readonly idScope?: string;
   readonly maxDepth?: number;
   readonly maxNodes?: number;
   readonly renderNotice?: (code: string, message: string, nodeId: string) => ReactNode;
@@ -64,6 +75,7 @@ export interface RenderStaticTreeOptions {
 const PASCAL_RE = /^[A-Z][A-Za-z0-9]{0,47}$/;
 const SAFE_ID_RE = /^[A-Za-z_][A-Za-z0-9_:-]{0,63}$/;
 const SAFE_KEY_RE = /^[a-z][a-zA-Z0-9]{0,31}$/;
+const LEGACY_RUNTIME_ID_SCOPE_RE = /^spv2_\d+_/;
 const MAX_TEXT_NODE_CHARS = 16_384;
 const MAX_FRAME_TEXT_CHARS = 131_072;
 
@@ -97,6 +109,23 @@ export function renderStaticTree(
   const bo = { scopePrefix, keyframes, svgRefs, dropAuthorStyle, shapeBudget };
   const ro = options.readOnly === true;
   const lb = ro || options.linksHeld === true;
+  const withNodeIds = options.nodeIds === true;
+  const idScope = options.idScope;
+  // Author id behind a scoped VNode id; frames/snapshots without `idScope` predate it and use the
+  // default runtime prefix (`spv2_<n>_`) or none at all (hand-built snapshots).
+  const authorIdOf = (rawProps: Record<string, unknown> | undefined): string | undefined => {
+    const raw = rawProps?.id;
+    if (typeof raw !== "string") return undefined;
+    if (idScope) return raw.startsWith(idScope) && raw.length > idScope.length ? raw.slice(idScope.length) : undefined;
+    return raw.replace(LEGACY_RUNTIME_ID_SCOPE_RE, "") || undefined;
+  };
+  const markIds = (props: Record<string, unknown>, rawProps: Record<string, unknown> | undefined, nodeAttr: string | undefined): void => {
+    if (nodeAttr) props[SPROUT_NODE_ATTR] = nodeAttr;
+    if (typeof props.id === "string") {
+      const authorId = authorIdOf(rawProps);
+      if (authorId) props[SPROUT_ID_ATTR] = authorId;
+    }
+  };
   const { dispatch } = options;
 
   const takeText = (s: string, max: number): string => {
@@ -176,7 +205,9 @@ export function renderStaticTree(
 
     const el = node as unknown as ProtocolVElement;
     const tag = typeof el.tag === "string" ? el.tag : "";
-    const id = typeof el.id === "string" && SAFE_ID_RE.test(el.id) ? el.id : `n_${ctr.n}`;
+    const stableId = typeof el.id === "string" && SAFE_ID_RE.test(el.id);
+    const id = stableId ? (el.id as string) : `n_${ctr.n}`;
+    const nodeAttr = withNodeIds && stableId ? id : undefined;
     const rawKids = Array.isArray(el.children) ? el.children : undefined;
     const rawProps = isPlain(el.props) ? el.props : undefined;
 
@@ -188,6 +219,7 @@ export function renderStaticTree(
         id,
         ctr,
       );
+      markIds(svgProps, rawProps, nodeAttr);
       if (!ro) Object.assign(svgProps, bindVNodeEvents(el.events, id, dispatch));
       return createElement(tag, svgProps, ...renderKids(rawKids, depth, preval, true, null, ancestors, null));
     }
@@ -215,9 +247,10 @@ export function renderStaticTree(
       if (prep.dropElement) return null;
       if (prep.blockedImage && tag === "img") {
         const alt = prep.imageAlt;
-        return createElement("span", { key: id, "data-sprout-readonly-media": "", role: alt ? "img" : undefined, "aria-label": alt || undefined }, alt);
+        return createElement("span", { key: id, "data-sprout-readonly-media": "", [SPROUT_NODE_ATTR]: nodeAttr, role: alt ? "img" : undefined, "aria-label": alt || undefined }, alt);
       }
       const htmlProps = capVNodeProps(prep.props, id, ctr);
+      markIds(htmlProps, rawProps, nodeAttr);
       const nm = readNodeMeta(id);
       if (nm.pending || nm.stagePending) htmlProps["data-sprout-pending"] = "";
       if (options.activatingNodeIds?.has(id)) {

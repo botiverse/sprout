@@ -232,6 +232,7 @@ export function useRuntimeLifecycle(params: UseRuntimeLifecycleParams): void {
           snapshot: refs.initialSnapshotPropRef.current,
           pool,
           chatContext: initialChatContextRef.current,
+          hostData: refs.hostDataRef.current,
           reducedMotion: initialReducedMotionRef.current,
           colorScheme: initialColorSchemeRef.current,
           delayedRemoveMs: refs.cbRef.current.delayedRemoveMs,
@@ -251,6 +252,7 @@ export function useRuntimeLifecycle(params: UseRuntimeLifecycleParams): void {
         refs.lastSyncedSnapshotRef.current = refs.initialSnapshotPropRef.current;
         refs.lastSyncedColorSchemeRef.current = initialColorSchemeRef.current;
         refs.lastSyncedChatContextRef.current = initialChatContextRef.current;
+        refs.lastSyncedHostDataRef.current = refs.hostDataRef.current;
         refs.lastSyncedReducedMotionRef.current = initialReducedMotionRef.current;
         setters.setHydrationFailed(false);
         runtimeGenRef.current += 1;

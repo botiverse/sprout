@@ -33,7 +33,7 @@ import {
   recomputeProjection,
   reconcileConfirmedSnapshot,
 } from "./sharedOps.js";
-import { createRuntimeState, isRuntimeHydrated } from "./state.js";
+import { createRuntimeState, isRuntimeHydrated, pushDiag, serializeHostData } from "./state.js";
 import type { RuntimeState } from "./state.js";
 import type {
   DispatchOptions,
@@ -469,6 +469,46 @@ export class SproutRuntime {
       return null;
     }
     return runGuardedRender(s, (sandbox) => sandbox.setChatContext(text));
+  }
+
+  /**
+   * Replaces the host data guest code reads via `useHostData()` / `host.data` and re-renders
+   * (no recompile). Values are compared by serialized JSON, so passing an equal value is a no-op.
+   * Oversized or unserializable values clear the data and report a `RESOURCE_BLOCKED` diagnostic.
+   */
+  setHostData(value: unknown): V2SurfaceFrame | null {
+    const s = this.s;
+    if (s.disposed) return null;
+    const next = serializeHostData(value, s.maxHostDataChars);
+    if (next.error) {
+      pushDiag(s, "RESOURCE_BLOCKED", next.error);
+      try {
+        s.callbacks.onLog?.("warn", next.error);
+      } catch {
+        // Never let a throwing `onLog` break host data sync.
+      }
+    }
+    if (next.json === s.hostDataJson) return null;
+    s.hostDataJson = next.json;
+    if (!this.hydrated) {
+      s.staleWhileEvicted = true;
+      return null;
+    }
+    if (s.sandboxDepth > 0) {
+      s.deferredHostDataPending = true;
+      s.deferredEnvSyncPending = true;
+      return null;
+    }
+    if (!s.compiledCode) {
+      // Keep the live sandbox in sync even before a successful compile (no frame to render yet).
+      try {
+        withActiveSandbox(s, (sandbox) => sandbox.setHostData(next.json), true, false);
+      } catch (err) {
+        handleUnguardedSandboxError(s, err);
+      }
+      return null;
+    }
+    return runGuardedRender(s, (sandbox) => sandbox.setHostData(next.json));
   }
 
   setReducedMotion(reduce: boolean): V2SurfaceFrame | null {

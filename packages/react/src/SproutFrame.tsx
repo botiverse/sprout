@@ -112,6 +112,13 @@ export interface SproutFrameProps {
   errorResetKey?: unknown;
   maxHeight?: string | number;
   theme?: SproutTheme | "light" | "dark";
+  /**
+   * Render the card chrome (border, label header, padded body, styled status/footer rows; default
+   * `true`). When `false`, renders only a themed `[data-sprout-unframed]` box holding the contained
+   * `[data-sprout-content]` wall, followed by any `status` / `footer` / `transparency` nodes as
+   * unstyled siblings, so hosts can draw their own card chrome.
+   */
+  framed?: boolean;
   className?: string;
   style?: CSSProperties;
   reducedMotion?: boolean;
@@ -172,15 +179,48 @@ const HOST_STYLE_PREC = "sprout";
 
 export function SproutFrame(p: SproutFrameProps): ReactNode {
   const { label, stageBadge, reducedMotion, theme, style, maxHeight } = p;
+  const boxStyle = theme || style ? { ...(theme ? sproutThemeStyle(theme) : undefined), ...style } : undefined;
+  const sheets = (
+    <>
+      <style href="sp-frame" precedence={HOST_STYLE_PREC}>{FRAME_BASE_CSS}</style>
+      {reducedMotion ? <style href="sp-rm" precedence={HOST_STYLE_PREC}>{REDUCED_MOTION_CSS}</style> : null}
+    </>
+  );
+  const content = p.children ? (
+    <div
+      data-sprout-content=""
+      style={maxHeight === undefined ? FRAME_WALL : { ...FRAME_WALL, maxHeight, overflow: "auto" }}
+    >
+      <SproutErrorBoundary fallbackText={p.fallbackText} locale={p.locale} resetKey={p.errorResetKey}>
+        {p.children}
+      </SproutErrorBoundary>
+    </div>
+  ) : null;
+  if (p.framed === false) {
+    // Content box only: same theme variables, base CSS, and containment wall; no border/label/padding.
+    return (
+      <div
+        data-sprout-unframed=""
+        data-sprout-reduced-motion={reducedMotion ? "" : undefined}
+        className={p.className}
+        style={boxStyle}
+      >
+        {sheets}
+        {content}
+        {p.status}
+        {p.footer}
+        {p.transparency}
+      </div>
+    );
+  }
   return (
     <section
       data-sprout-frame=""
       data-sprout-reduced-motion={reducedMotion ? "" : undefined}
       className={p.className}
-      style={theme || style ? { ...(theme ? sproutThemeStyle(theme) : undefined), ...style } : undefined}
+      style={boxStyle}
     >
-      <style href="sp-frame" precedence={HOST_STYLE_PREC}>{FRAME_BASE_CSS}</style>
-      {reducedMotion ? <style href="sp-rm" precedence={HOST_STYLE_PREC}>{REDUCED_MOTION_CSS}</style> : null}
+      {sheets}
       {label !== null || stageBadge ? (
         <header data-sprout-frame-label="">
           <span>{label !== null ? (label ?? "Interactive UI") : null}</span>
@@ -191,18 +231,7 @@ export function SproutFrame(p: SproutFrameProps): ReactNode {
           ) : null}
         </header>
       ) : null}
-      {p.children ? (
-        <div data-sprout-body="">
-          <div
-            data-sprout-content=""
-            style={maxHeight === undefined ? FRAME_WALL : { ...FRAME_WALL, maxHeight, overflow: "auto" }}
-          >
-            <SproutErrorBoundary fallbackText={p.fallbackText} locale={p.locale} resetKey={p.errorResetKey}>
-              {p.children}
-            </SproutErrorBoundary>
-          </div>
-        </div>
-      ) : null}
+      {content ? <div data-sprout-body="">{content}</div> : null}
       {p.status ? <div data-sprout-frame-status="">{p.status}</div> : null}
       {p.footer ? <div data-sprout-frame-footer="">{p.footer}</div> : null}
       {p.transparency ? <div data-sprout-transparency="">{p.transparency}</div> : null}

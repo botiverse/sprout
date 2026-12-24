@@ -15,7 +15,12 @@ import {
   stageOrInvoke,
 } from "./state.js";
 import type { RuntimeState } from "./state.js";
-import { isInterruptedSandboxError, isSandboxError, safeErrorMessage } from "./types.js";
+import {
+  MAX_HOST_ACTION_RESULT_CHARS,
+  isInterruptedSandboxError,
+  isSandboxError,
+  safeErrorMessage,
+} from "./types.js";
 
 export function createFreshSandbox(s: RuntimeState): Sandbox {
   const sb = createSandbox(
@@ -69,17 +74,20 @@ export function createFreshSandbox(s: RuntimeState): Sandbox {
       },
       onHostInvoke: (action, params) => {
         if (!s.inDispatch) {
-          pushDiag(s, "ORIGIN_DENIED", `host.invoke("${action}") is only allowed during user event dispatch`);
-          return;
+          const msg = `host.invoke("${action}") is only allowed during user event dispatch`;
+          pushDiag(s, "ORIGIN_DENIED", msg);
+          return msg;
         }
         if (s.streaming) {
-          pushDiag(s, "ORIGIN_DENIED", `host.invoke("${action}") is disabled while streaming`);
-          return;
+          const msg = `host.invoke("${action}") is disabled while streaming`;
+          pushDiag(s, "ORIGIN_DENIED", msg);
+          return msg;
         }
         const manifestActions = s.manifest?.actions;
         if (manifestActions && !Object.hasOwn(manifestActions, action)) {
-          pushDiag(s, "ORIGIN_DENIED", `host.invoke("${action}") is not declared in HostManifest`);
-          return;
+          const msg = `host.invoke("${action}") is not declared in HostManifest`;
+          pushDiag(s, "ORIGIN_DENIED", msg);
+          return msg;
         }
         const actionMax = manifestActions?.[action]?.maxPerEvent;
         const prevActionCount = s.hostActionCountsInDispatch[action] ?? 0;
@@ -87,17 +95,21 @@ export function createFreshSandbox(s: RuntimeState): Sandbox {
           s.hostActionsInDispatch >= s.maxHostActionsPerDispatch ||
           (actionMax !== undefined && prevActionCount >= actionMax)
         ) {
+          const msg = `host.invoke("${action}") exceeded per-event action limit`;
           if (!s.hostActionRateLimitedInDispatch) {
             s.hostActionRateLimitedInDispatch = true;
-            pushDiag(s, "RATE_LIMITED", `host.invoke("${action}") exceeded per-event action limit`);
+            pushDiag(s, "RATE_LIMITED", msg);
           }
-          return;
+          return msg;
         }
         s.hostActionsInDispatch++;
         s.hostActionCountsInDispatch[action] = prevActionCount + 1;
+        const id = ++s.hostInvokeSeq;
+        const epoch = s.sandboxEpoch;
         stageOrInvoke(s, () => {
-          if (!s.disposed) s.callbacks.onHostAction?.(action, params);
+          if (!s.disposed) runHostAction(s, id, epoch, action, params);
         });
+        return id;
       },
       onEndEvent: (stoppedPropagation, defaultPrevented) => {
         // Drop host `inDispatch` immediately after event handler returns, BEFORE post-handler
@@ -125,15 +137,89 @@ export function createFreshSandbox(s: RuntimeState): Sandbox {
     },
   );
 
+  s.sandboxEpoch++;
   if (s.componentNames.length > 0) sb.defineComponents(s.componentNames);
   if (s.allowImports) sb.setImportsEnabled(true);
   if (Object.keys(s.virtualModules).length > 0) sb.registerVirtualModules(s.virtualModules);
   if (Object.keys(s.registeredModules).length > 0) sb.registerModules(s.registeredModules);
   if (s.chatContext !== null) sb.setChatContext(s.chatContext);
+  if (s.hostDataJson !== null) sb.setHostData(s.hostDataJson);
   if (s.reducedMotion) sb.setReducedMotion(true);
   if (s.colorScheme !== "light") sb.setColorScheme(s.colorScheme);
   sb.setSharedV2(buildGuestSharedPayloadJson(s), false);
   return sb;
+}
+
+type HostActionOutcome = { readonly ok: true; readonly value: unknown } | { readonly ok: false; readonly error: string };
+
+function errorText(err: unknown): string {
+  const msg = safeErrorMessage(err);
+  return (msg || "Host action failed").slice(0, 500);
+}
+
+/**
+ * Runs the host `onHostAction` handler for an accepted `host.invoke()` and delivers its (possibly
+ * async) result back to the guest promise. Synchronous throws still propagate to the caller's
+ * `flushCallbacks` (logged as a host callback error) after the guest is told.
+ */
+function runHostAction(s: RuntimeState, id: number, epoch: number, action: string, params: unknown): void {
+  const handler = s.callbacks.onHostAction;
+  if (!handler) {
+    queueSettle(s, id, epoch, { ok: false, error: `No host handler for "${action}"` });
+    return;
+  }
+  let ret: unknown;
+  try {
+    ret = handler(action, params);
+  } catch (err) {
+    queueSettle(s, id, epoch, { ok: false, error: errorText(err) });
+    throw err;
+  }
+  Promise.resolve(ret).then(
+    (value) => settleHostAction(s, id, epoch, { ok: true, value }),
+    (err: unknown) => settleHostAction(s, id, epoch, { ok: false, error: errorText(err) }),
+  );
+}
+
+function queueSettle(s: RuntimeState, id: number, epoch: number, outcome: HostActionOutcome): void {
+  void Promise.resolve().then(() => settleHostAction(s, id, epoch, outcome));
+}
+
+function serializeOutcome(outcome: HostActionOutcome): string {
+  if (!outcome.ok) return JSON.stringify({ ok: false, error: outcome.error });
+  if (outcome.value === undefined) return '{"ok":true}';
+  let json: string | undefined;
+  try {
+    json = JSON.stringify({ ok: true, value: outcome.value });
+  } catch {
+    json = undefined;
+  }
+  if (json === undefined) return JSON.stringify({ ok: false, error: "Host action result is not JSON-serializable" });
+  if (json.length > MAX_HOST_ACTION_RESULT_CHARS) {
+    return JSON.stringify({ ok: false, error: `Host action result exceeds ${MAX_HOST_ACTION_RESULT_CHARS} characters` });
+  }
+  return json;
+}
+
+function settleHostAction(s: RuntimeState, id: number, epoch: number, outcome: HostActionOutcome): void {
+  // The guest promise lives in one QuickJS context: drop results for disposed/evicted/replaced sandboxes.
+  if (s.disposed || epoch !== s.sandboxEpoch || !isRuntimeHydrated(s)) return;
+  if (s.sandboxDepth > 0 || s.flushCallbackDepth > 0) {
+    queueSettle(s, id, epoch, outcome);
+    return;
+  }
+  const frame = runGuardedRender(s, (sandbox) => sandbox.settleInvoke(id, serializeOutcome(outcome)));
+  if (frame) {
+    try {
+      s.callbacks.onAsyncFrame?.(frame);
+    } catch (err) {
+      try {
+        s.callbacks.onLog?.("error", `Host callback error: ${safeErrorMessage(err)}`);
+      } catch {
+        // Never let a throwing `onLog` escape a microtask.
+      }
+    }
+  }
 }
 
 export function invalidateSandbox(s: RuntimeState): void {
@@ -332,11 +418,14 @@ export function withActiveSandbox<T>(
           s.compiledCode
         ) {
           s.deferredEnvSyncPending = false;
+          const syncHostData = s.deferredHostDataPending;
+          s.deferredHostDataPending = false;
           runGuardedRender(s, (sandbox) => {
+            const f0 = syncHostData ? sandbox.setHostData(s.hostDataJson) : null;
             const f1 = sandbox.setChatContext(s.chatContext);
             const f2 = sandbox.setReducedMotion(s.reducedMotion);
             const f3 = sandbox.setColorScheme(s.colorScheme);
-            return f3 ?? f2 ?? f1;
+            return f3 ?? f2 ?? f1 ?? f0;
           });
         }
         if (

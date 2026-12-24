@@ -93,6 +93,14 @@ export interface SproutViewProps {
   readonly label?: ReactNode;
   readonly footer?: ReactNode;
   readonly maxHeight?: string | number;
+  /**
+   * Render the built-in card frame chrome (border, padding, label header) around the content
+   * (default `true`). With `framed={false}` only the content box (`[data-sprout-unframed]` >
+   * `[data-sprout-content]` > `[data-sprout-root]`) is rendered, still themed and contained, so a
+   * host can draw its own card around it. Host status/footer rows (pending, conflicts, undo, stage
+   * confirm) still render as unstyled siblings after the content box when they have something to show.
+   */
+  readonly framed?: boolean;
   readonly className?: string;
   readonly style?: CSSProperties;
   readonly confirmIrreversibleStage?: boolean;

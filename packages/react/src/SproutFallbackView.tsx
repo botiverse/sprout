@@ -70,20 +70,10 @@ export function SproutFallbackView(props: SproutFallbackViewProps): ReactNode {
       </div>
     ) : null;
 
-  if (!framed) {
-    return (
-      <>
-        {content}
-        {slowBanner}
-        {footer}
-        {props.transparency}
-      </>
-    );
-  }
-
   return (
     <SproutFrame
       {...props}
+      framed={framed}
       footer={
         slowBanner || footer ? (
           <>

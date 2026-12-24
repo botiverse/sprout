@@ -10,6 +10,21 @@ Host-agnostic React renderer for Sprout V2: lazy-hydrating `<SproutView>`, zero-
 - `@sprout-build/react/registry` — Thin-passthrough `createComponentRegistry()`, portal bridge, and `<HostSecretInput>` secret vault input.
 - `@sprout-build/react/host-text` — Zero-QuickJS host text sanitizer and confirmation-label helpers.
 
+## Host Integration
+
+### Frameless rendering (`framed={false}`)
+
+`<SproutView framed={false}>` (and `<SproutStaticView framed={false}>`) skips the built-in card chrome (border, label header, body padding) and renders only the content box, so a host can place the card inside its own card or page layout without overriding Sprout's internal styles:
+
+```
+[data-sprout-unframed]          theme variables (--sprout-*), className/style
+  [data-sprout-content]         containment wall (contain: layout style paint; overflow: clip)
+    [data-sprout-root]          the card's rendered tree
+  ...status / footer rows       host notices (pending, conflicts, undo, stage confirm) when present
+```
+
+`label` is ignored when unframed. Host status/footer rows still render (as unstyled siblings after `[data-sprout-content]`) whenever there is something to show, because they carry user-facing shared-state controls.
+
 ## Peer Dependencies
 
 - `react` `^19`

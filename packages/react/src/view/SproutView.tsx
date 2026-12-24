@@ -102,6 +102,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
     label,
     footer,
     maxHeight,
+    framed = true,
     className,
     style,
     confirmIrreversibleStage = true,
@@ -552,6 +553,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
             stageBadge={stageBadge}
             theme={theme}
             maxHeight={maxHeight}
+            framed={framed}
             reducedMotion={reducedMotion}
             footer={combinedFooter}
             className={className}
@@ -576,6 +578,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
           stageBadge={stageBadge}
           theme={theme}
           maxHeight={maxHeight}
+          framed={framed}
           reducedMotion={reducedMotion}
           footer={combinedFooter}
           className={className}
@@ -629,6 +632,7 @@ export const SproutView = forwardRef<SproutViewHandle, SproutViewProps>(function
         footer={combinedFooter}
         theme={theme}
         maxHeight={maxHeight}
+        framed={framed}
         fadeIn={refs.didFadeRef.current}
         errorResetKey={`${cardIdentityKey}:${effectiveFrame?.revision ?? 0}`}
         slowCardMs={slowCardMs}

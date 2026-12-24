@@ -2,6 +2,11 @@
 
 All notable changes to Sprout are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`framed={false}` on `<SproutView>` (`@sprout-build/react`, #83):** Renders only the themed, contained content box (`[data-sprout-unframed]` > `[data-sprout-content]` > `[data-sprout-root]`) without the frame border, label header, or body padding, so hosts can embed cards in their own chrome without overriding internal class names. `<SproutStaticView framed={false}>` / `<SproutFallbackView framed={false}>` now render the same box (previously a bare fragment without theme variables or the `[data-sprout-content]` containment wall), and also keep `status` / `footer` rows as unstyled siblings.
+
 ## [0.0.3] - 2026-12-15
 
 ### Fixed

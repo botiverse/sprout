@@ -82,6 +82,8 @@ export function installGuestRuntime(
     handlerLimitNoted: false,
     chatContext: null,
     hostData: null,
+    pendingInvokes: p.createNullObj(),
+    pendingInvokeCount: 0,
     motionReduced: false,
     colorScheme: "light",
     loading: 0,
@@ -246,6 +248,33 @@ export function installGuestRuntime(
     return helpers.safeJsonStringify(renderer.renderTree());
   });
 
+  // Delivers a host result to a pending `host.invoke()` promise; the host then drains QuickJS
+  // pending jobs (resuming `await`ing guest code) and calls FLUSH to render any state changes.
+  entry(GUEST_ENTRY.SETTLE_INVOKE, (id: any, json: any) => {
+    const key = p.StringC(id);
+    if (!p.hasOwn(state.pendingInvokes, key)) return "";
+    const resolve = state.pendingInvokes[key]!;
+    delete state.pendingInvokes[key];
+    state.pendingInvokeCount--;
+    let result: any;
+    try {
+      result = p.jsonParse(typeof json === "string" ? json : "null");
+    } catch {
+      result = null;
+    }
+    resolve(
+      result && typeof result === "object" && result.ok === true
+        ? p.freeze({ ok: true, value: result.value })
+        : p.freeze({ ok: false, error: result && typeof result.error === "string" ? result.error : "Host action failed" }),
+    );
+    return "";
+  });
+
+  entry(GUEST_ENTRY.FLUSH, () => {
+    state.cur = null;
+    return state.dirty && state.root ? helpers.safeJsonStringify(renderer.renderTree()) : "";
+  });
+
   entry(GUEST_ENTRY.SCHEDULE, () => helpers.safeJsonStringify(timersMod.schedule()));
   entry(GUEST_ENTRY.RENDER, () => helpers.safeJsonStringify(renderer.renderTree()));
 
@@ -260,6 +289,8 @@ export function installGuestRuntime(
     state.v2Building = p.createNullObj();
     state.semanticValues = p.createNullObj();
     state.semanticCount = 0;
+    state.pendingInvokes = p.createNullObj();
+    state.pendingInvokeCount = 0;
     return "";
   });
 
@@ -378,6 +409,10 @@ export function installGuestRuntime(
   });
 
   // ---- frozen host API ------------------------------------------------------
+  function failedInvoke(error: string): Promise<any> {
+    return new p.PromiseC((resolve) => resolve(p.freeze({ ok: false, error })));
+  }
+
   const hostApi = p.freeze({
     /** Current host data (deep-frozen JSON or `null`); read during render for live values. */
     get data(): any {
@@ -404,10 +439,13 @@ export function installGuestRuntime(
       if (typeof url !== "string") throw new p.ErrorC("host.openLink(url): url must be a string");
       if (typeof bridge.openLink === "function") bridge.openLink(url);
     },
-    invoke: (action: any, params?: any): void => {
+    // Resolves to `{ ok: true, value }` with the host handler's (JSON) result, or `{ ok: false, error }`
+    // when denied, rate limited, undeclared, or the host handler fails. Fire-and-forget callers may
+    // ignore the returned promise.
+    invoke: (action: any, params?: any): Promise<any> => {
       if (state.origin !== "event") {
         denied("host.invoke", typeof action === "string" ? action : "action");
-        return;
+        return failedInvoke("host.invoke is only allowed inside user event handlers");
       }
       if (typeof action !== "string" || action.length === 0 || action.length > 128) {
         throw new p.ErrorC("host.invoke(action, params): action must be a non-empty string");
@@ -416,7 +454,18 @@ export function installGuestRuntime(
       if (serialized.length > MAX_SNAPSHOT_BYTES) {
         throw new p.ErrorC("host.invoke: params exceed " + MAX_SNAPSHOT_BYTES + " characters");
       }
-      if (typeof bridge.invoke === "function") bridge.invoke(action, serialized);
+      if (typeof bridge.invoke !== "function") return failedInvoke("host.invoke is not available");
+      if (state.pendingInvokeCount >= GUEST_LIMITS.MAX_PENDING_INVOKES) {
+        return failedInvoke("Too many host actions awaiting a result");
+      }
+      const res = bridge.invoke(action, serialized);
+      if (typeof res !== "number" || !(res > 0)) {
+        return failedInvoke(typeof res === "string" && res ? res : "host.invoke(\"" + action + "\") was rejected");
+      }
+      return new p.PromiseC((resolve) => {
+        state.pendingInvokes[p.StringC(res)] = resolve;
+        state.pendingInvokeCount++;
+      });
     },
   });
   p.defineProp(G, "host", {

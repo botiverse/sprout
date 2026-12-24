@@ -35,6 +35,8 @@ export const GUEST_ENTRY = {
   LOAD: "__load",
   RENDER: "__render",
   DISPATCH: "__dispatch",
+  SETTLE_INVOKE: "__settleInvoke",
+  FLUSH: "__flush",
   TICK: "__tick",
   SCHEDULE: "__schedule",
   UNMOUNT: "__unmount",

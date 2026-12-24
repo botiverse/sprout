@@ -13,7 +13,7 @@ export interface GuestGlobal {
   __denied?: (what: string, origin: string, detail: string) => void;
   __chatDraft?: (text: string) => void;
   __openLink?: (url: string) => void;
-  __hostInvoke?: (action: string, paramsJson: string) => void;
+  __hostInvoke?: (action: string, paramsJson: string) => number | string | void;
   __endEvent?: (stoppedPropagation?: number, defaultPrevented?: number) => void;
   __sharedOp?: (opJson: string) => string;
   __memoryLimit?: number;
@@ -131,6 +131,7 @@ export interface GuestPrimordials {
   TypeErrorC: TypeErrorConstructor;
   FunctionC: FunctionConstructor;
   MapC: MapConstructor;
+  PromiseC: PromiseConstructor;
   mapGet: <K, V>(m: Map<K, V>, k: K) => V | undefined;
   mapSet: <K, V>(m: Map<K, V>, k: K, v: V) => void;
   mapDelete: <K, V>(m: Map<K, V>, k: K) => void;
@@ -153,7 +154,8 @@ export interface HostBridge {
   denied?: (what: string, origin: string, detail: string) => void;
   chatDraft?: (text: string) => void;
   openLink?: (url: string) => void;
-  invoke?: (action: string, paramsJson: string) => void;
+  /** Returns a positive invocation id when the host accepted the action, else a rejection reason. */
+  invoke?: (action: string, paramsJson: string) => number | string | void;
   endEvent?: (stoppedPropagation?: number, defaultPrevented?: number) => void;
   sharedOp?: (opJson: string) => string;
   maxNativeArrayOpLen: number;
@@ -205,6 +207,9 @@ export interface GuestState {
   chatContext: string | null;
   /** Deep-frozen host-provided JSON (`useHostData()` / `host.data`), `null` when unset. */
   hostData: any;
+  /** Resolvers of `host.invoke()` promises awaiting a host result, keyed by invocation id. */
+  pendingInvokes: Record<string, (result: any) => void>;
+  pendingInvokeCount: number;
   motionReduced: boolean;
   colorScheme: "light" | "dark";
   loading: number;
@@ -220,4 +225,5 @@ export const GUEST_LIMITS = {
   MAX_DELAY: 2_147_483_647,
   MAX_TIMERS: 64,
   MAX_RAF: 32,
+  MAX_PENDING_INVOKES: 64,
 } as const;

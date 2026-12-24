@@ -73,6 +73,7 @@ Inside agent-authored JSX, React hooks (`useState`, `useEffect`, `useMemo`, `use
 - `useShared(name)` — read viewer-projected shared state and emit typed operations inside user event handlers
 - `host.chat.draft(text)` — fill the host composer so the reader can review/edit before sending
 - `host.openLink(url)` — ask the host to open an `http(s)` URL
+- `host.invoke(action, params)` — ask the host to run a `HostManifest` action; returns a promise resolving to `{ ok: true, value }` (the host handler's JSON result) or `{ ok: false, error }` (denied, undeclared, rate limited, or the handler failed). Call it synchronously inside the event handler (before any other `await`); ignoring the promise keeps fire-and-forget behavior
 - `useHostData()` / `host.data` — read-only (deep-frozen) JSON the host passes as `<SproutView hostData={...}>`; host updates re-render the card in place without recompiling (`host.data` is the same value as a plain getter, for helper modules that read it during render)
 
 Strict origin enforcement ensures only real user event handlers can trigger `host.*` or `useShared` writes; render, module, effect, and timer bodies can only update local state. See [`docs/allowlist.md`](docs/allowlist.md) for the full public HTML/CSS/SVG allowlist and host-owned UI boundaries.

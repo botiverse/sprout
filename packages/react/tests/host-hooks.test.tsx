@@ -280,4 +280,64 @@ describe("@sprout-build/react host hooks", () => {
     await render({ rows: [{ id: "a", label: "Alpha" }, { id: "b", label: "Beta" }] });
     expect(updates.length).toBe(before);
   });
+
+  it("onHostAction results resolve the guest's await host.invoke() and re-render the card", async () => {
+    const src = `
+      export default function Ask() {
+        const [status, setStatus] = useState("idle");
+        return (
+          <div>
+            <p data-testid="status">{status}</p>
+            <button onClick={async () => {
+              setStatus("sending");
+              const r = await host.invoke("ottie.ask", { text: "why?" });
+              setStatus(r.ok ? "sent " + r.value.decisionId : "failed: " + r.error);
+            }}>Ask</button>
+          </div>
+        );
+      }
+    `;
+    const { root, el } = mount();
+    const seen: Array<[string, unknown]> = [];
+    let respond: (v: unknown) => void = () => {};
+    let fail = false;
+    await act(async () => {
+      root.render(
+        <SproutView
+          messageId="m_invoke"
+          source={src}
+          actor={AUTHOR}
+          components={TEST_COMPONENTS}
+          hydrateMode="eager"
+          loadCore={async () => sproutCore}
+          manifest={{ hostId: "ottie", actions: { "ottie.ask": { description: "ask", maxPerEvent: 1 } } }}
+          onHostAction={(action, params) => {
+            seen.push([action, params]);
+            if (fail) throw new Error("Too many requests");
+            return new Promise((r) => (respond = r));
+          }}
+        />,
+      );
+    });
+    await flushMicrotasks();
+    const status = () => el.querySelector("p")?.textContent;
+    await act(async () => {
+      (el.querySelector("button") as HTMLButtonElement).click();
+    });
+    await flushMicrotasks();
+    expect(seen).toEqual([["ottie.ask", { text: "why?" }]]);
+    expect(status()).toBe("sending");
+    await act(async () => {
+      respond({ decisionId: "d_7" });
+    });
+    await flushMicrotasks();
+    expect(status()).toBe("sent d_7");
+
+    fail = true;
+    await act(async () => {
+      (el.querySelector("button") as HTMLButtonElement).click();
+    });
+    await flushMicrotasks();
+    expect(status()).toBe("failed: Too many requests");
+  });
 });

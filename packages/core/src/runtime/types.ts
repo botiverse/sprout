@@ -58,8 +58,19 @@ export interface SproutRuntimeCallbacks {
   onDraft?(text: string): void;
   /** Called by `host.openLink(url)` inside a user event handler (verified http/https). */
   onOpenLink?(url: string): void;
-  /** Called by `host.invoke(action, params)` inside a user event handler (Reverse Host Manifest actions). */
-  onHostAction?(action: string, params: unknown): void;
+  /**
+   * Called by `host.invoke(action, params)` inside a user event handler (Reverse Host Manifest
+   * actions), after manifest validation and per-event rate limits. The return value (or the
+   * settled value of a returned promise) is delivered to the guest as `{ ok: true, value }`
+   * (JSON); a throw/rejection becomes `{ ok: false, error: message }`. Returning nothing keeps
+   * fire-and-forget behavior (`{ ok: true }`).
+   */
+  onHostAction?(action: string, params: unknown): unknown;
+  /**
+   * Called with a frame rendered outside a host-initiated call, e.g. when guest code resumed after
+   * a `host.invoke()` result and changed state. Hosts should render it like any returned frame.
+   */
+  onAsyncFrame?(frame: V2SurfaceFrame): void;
   /** Called by `console.*` inside QuickJS. */
   onLog?(level: string, message: string): void;
   /** Called when the LRU `SandboxPool` evicts this surface's QuickJS context (useful for `/static` caching). */
@@ -186,6 +197,8 @@ export const DEFAULT_MAX_OPS_PER_DISPATCH = 16;
 export const DEFAULT_MAX_OPEN_LINKS_PER_DISPATCH = 1;
 export const DEFAULT_MAX_DRAFTS_PER_DISPATCH = 1;
 export const DEFAULT_MAX_HOST_ACTIONS_PER_DISPATCH = 4;
+/** Max serialized JSON chars of a host action result delivered back to guest code. */
+export const MAX_HOST_ACTION_RESULT_CHARS = 65_536;
 
 let nextV2ScopeNum = 1;
 export function allocateScopeId(): string {

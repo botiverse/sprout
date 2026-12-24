@@ -259,13 +259,20 @@ export function buildRuntimeCallbacks(
     },
     onHostAction: (action, actionParams) => {
       const rt = getRuntime();
-      if (refs.conflictProbeCaptureRef.current) return;
+      if (refs.conflictProbeCaptureRef.current) return Promise.reject(new Error("Host action not sent"));
       if (
         refs.runtimeRef.current === rt &&
         refs.committedIdentityRef.current === capturedIdentityKey
       ) {
-        binding.onHostAction?.(action, actionParams);
+        const handler = binding.onHostAction;
+        if (!handler) return Promise.reject(new Error(`No host handler for "${action}"`));
+        return handler(action, actionParams);
       }
+      return Promise.reject(new Error("Card is no longer active"));
+    },
+    onAsyncFrame: (frame) => {
+      if (isCancelled()) return;
+      settlement.applyRuntimeMutationFrame(getRuntime(), frame);
     },
     onLog: (level, msg) => {
       const rt = getRuntime();

@@ -148,8 +148,14 @@ export interface SproutViewProps {
   readonly manifest?: HostManifest;
   /** Optional Multi-CDN / virtual module resolution policy for sandboxed `import`s. */
   readonly modulePolicy?: ModulePolicy;
-  /** Optional host handler for guest `host.invoke(action, params)` requests. */
-  readonly onHostAction?: (action: string, params: unknown) => void;
+  /**
+   * Optional host handler for guest `host.invoke(action, params)` requests (called only from user
+   * events, after `manifest` validation and per-event rate limits). Its return value, or the
+   * settled value of a returned promise, resolves the guest's `await host.invoke(...)` as
+   * `{ ok: true, value }` (JSON, <= 64 KiB); a throw/rejection resolves `{ ok: false, error }`.
+   * Returning nothing keeps fire-and-forget behavior.
+   */
+  readonly onHostAction?: (action: string, params: unknown) => unknown;
   readonly onSharedOp?: (
     wireOp: SharedOpRequest,
     meta: LocalOpMeta,

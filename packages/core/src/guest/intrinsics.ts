@@ -60,6 +60,7 @@ export function capturePrimordials(): GuestPrimordials {
   const RangeErrorC = RangeError;
   const TypeErrorC = TypeError;
   const FunctionC = Function;
+  const PromiseC = Promise;
   const MapC = Map;
   const mGet = MapC.prototype.get;
   const mSet = MapC.prototype.set;
@@ -110,7 +111,7 @@ export function capturePrimordials(): GuestPrimordials {
     rApply, rConstruct, defineProp, getOwnDesc, getProtoOf, freeze, objectIs, createObj,
     ownKeys, hasOwn, createNullObj, jsonParse, jsonStringify, isArray,
     arrPush, arrPop, arrJoin, arrSlice, StringC, NumberC, isFiniteNum,
-    ErrorC, RangeErrorC, TypeErrorC, FunctionC, MapC,
+    ErrorC, RangeErrorC, TypeErrorC, FunctionC, MapC, PromiseC,
     mapGet, mapSet, mapDelete, mapClear, mapForEach, mapSize, mapFirstKey,
     reTest, strSlice, strCode, strLower, strStartsWith,
   };

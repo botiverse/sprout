@@ -71,6 +71,34 @@ export default function Board() {
 - `host.data` returns the same value from a getter, for helper code outside components (read it during render, not at module top level, to see updates).
 - Size is bounded separately from the 512 KB source budget: `SPROUT_WORKLOAD_LIMITS.maxHostDataChars` (1 MiB of serialized JSON; `SproutRuntime` option `maxHostDataChars`). Oversized or unserializable values are dropped (the guest sees `null`) with a `RESOURCE_BLOCKED` diagnostic.
 
+### Host action results (`onHostAction` + `await host.invoke()`)
+
+`onHostAction` may return a value or a promise; guest code can await the outcome to show "sent" / "confirmed" / error states:
+
+```tsx
+<SproutView
+  manifest={{ hostId: "ottie", actions: { "ottie.ask": { description: "Ask the agent", params: { text: "string" }, maxPerEvent: 1 } } }}
+  onHostAction={async (action, params) => {
+    if (action === "ottie.ask") return api.ask(params); // value must be JSON (<= 64 KiB)
+    throw new Error(`Unknown action ${action}`);
+  }}
+/>
+```
+
+```jsx
+// agent-authored card
+<button onClick={async () => {
+  setStatus("sending");
+  const r = await host.invoke("ottie.ask", { text }); // { ok: true, value } | { ok: false, error }
+  setStatus(r.ok ? "sent" : r.error);
+}}>Ask</button>
+```
+
+- Manifest validation and per-event limits (`maxPerEvent`, `maxHostActionsPerDispatch`) are unchanged; a rejected call resolves `{ ok: false, error }` immediately instead of reaching the host.
+- `host.invoke()` must be called synchronously inside a user event handler; calls from render, effects, timers, or code after an `await` resolve `{ ok: false }`.
+- A thrown error or rejected promise resolves `{ ok: false, error: message }`; a non-JSON or oversized result resolves `{ ok: false }` too. Results arriving after the card unmounted or its sandbox was evicted are dropped.
+- Existing fire-and-forget handlers (returning nothing) keep working; the guest promise resolves `{ ok: true }`.
+
 ## Peer Dependencies
 
 - `react` `^19`

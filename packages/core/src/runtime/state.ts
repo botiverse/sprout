@@ -113,6 +113,9 @@ export interface RuntimeState {
   chatContext: string | null;
   /** Serialized host data JSON (`null` when unset or rejected). */
   hostDataJson: string | null;
+  /** Incremented per fresh sandbox so `host.invoke()` results never reach a replaced guest. */
+  sandboxEpoch: number;
+  hostInvokeSeq: number;
   readonly maxHostDataChars: number;
   deferredHostDataPending: boolean;
   reducedMotion: boolean;
@@ -247,6 +250,8 @@ export function createRuntimeState(options: SproutRuntimeOptions): RuntimeState 
 
     chatContext: options.chatContext ?? null,
     hostDataJson: initialHostData.json,
+    sandboxEpoch: 0,
+    hostInvokeSeq: 0,
     maxHostDataChars,
     deferredHostDataPending: false,
     reducedMotion: options.reducedMotion === true,

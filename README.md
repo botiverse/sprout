@@ -76,6 +76,8 @@ Inside agent-authored JSX, React hooks (`useState`, `useEffect`, `useMemo`, `use
 - `host.invoke(action, params)` — ask the host to run a `HostManifest` action; returns a promise resolving to `{ ok: true, value }` (the host handler's JSON result) or `{ ok: false, error }` (denied, undeclared, rate limited, or the handler failed). Call it synchronously inside the event handler (before any other `await`); ignoring the promise keeps fire-and-forget behavior
 - `useHostData()` / `host.data` — read-only (deep-frozen) JSON the host passes as `<SproutView hostData={...}>`; host updates re-render the card in place without recompiling (`host.data` is the same value as a plain getter, for helper modules that read it during render)
 
+Hosts embedding cards in their own pages should read [Host Integration](packages/react/README.md#host-integration) (`hostData`, awaitable `host.invoke`, `framed={false}`, stable `data-sprout-node` / `data-sprout-id` anchors, and how to order global CSS resets against Sprout's `sprout-host` / `sprout-guest` cascade layers).
+
 Strict origin enforcement ensures only real user event handlers can trigger `host.*` or `useShared` writes; render, module, effect, and timer bodies can only update local state. See [`docs/allowlist.md`](docs/allowlist.md) for the full public HTML/CSS/SVG allowlist and host-owned UI boundaries.
 
 ## Development

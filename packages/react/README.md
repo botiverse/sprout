@@ -99,6 +99,38 @@ export default function Board() {
 - A thrown error or rejected promise resolves `{ ok: false, error: message }`; a non-JSON or oversized result resolves `{ ok: false }` too. Results arriving after the card unmounted or its sandbox was evicted are dropped.
 - Existing fire-and-forget handlers (returning nothing) keep working; the guest promise resolves `{ ok: true }`.
 
+### Host CSS and cascade layers
+
+Sprout already injects its stylesheets into two named cascade layers, declared in this order:
+
+| Layer / origin | What | Where |
+| --- | --- | --- |
+| `@layer sprout-host` | Base defaults inside cards (`box-sizing`, media `max-width`, `touch-action`; zero-specificity `:where()` selectors) | `<style href="sp-frame" precedence="sprout">`, hoisted to `<head>` by React 19 |
+| `@layer sprout-guest` | The card author's own `<style>` (scoped to `.sp_<…>_root`) | Inside the card, after `@layer sprout-host,sprout-guest;` |
+| unlayered | Frame chrome (`[data-sprout-frame]`, label/status/footer rows) | Same `sp-frame` sheet; not rendered with `framed={false}` |
+| inline `style` | Card `style={{…}}` props and theme variables (`--sprout-*`) | Element attributes |
+
+Per CSS Cascade Level 5, **any unlayered host rule beats every layered rule, whatever its specificity**. A global reset such as `button { all: unset }` or `table { border-collapse: separate }` therefore overrides the card author's `<style>` rules. (Card inline styles still win.) Sprout cannot fix this from its side: putting its CSS in any layer, `@layer sprout` included, keeps it below unlayered host CSS, and moving it out of layers would let card CSS compete with host CSS by specificity and override host layers that hosts rely on today. Instead, keep host resets out of cards in one of two ways:
+
+1. **Put resets in a layer ordered before Sprout's** (recommended). Pin the order once at the very top of the first stylesheet the page loads, so it holds no matter when Sprout's sheets are inserted:
+
+   ```css
+   @layer reset, base, sprout-host, sprout-guest;   /* host layers first, then Sprout's */
+   @layer reset { button { all: unset; } table { border-collapse: separate; } }
+   ```
+
+   With Tailwind v4: `@layer theme, base, sprout-host, sprout-guest, components, utilities;` (preflight lives in `base`).
+
+2. **Scope unlayered resets away from cards**, keeping zero specificity:
+
+   ```css
+   :where(button):not(:where([data-sprout-root] *)) { all: unset; }
+   ```
+
+Avoid `!important` in resets: important declarations in earlier layers beat later layers, including card styles.
+
+Host-wide defaults that should apply to card content but still yield to the card author (fonts, heading sizes, link colors) belong in a host layer ordered before `sprout-guest`, e.g. `.my-card :where(h2) { … }` inside `@layer my-card-base`.
+
 ## Peer Dependencies
 
 - `react` `^19`

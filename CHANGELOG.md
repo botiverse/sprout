@@ -14,6 +14,9 @@ All notable changes to Sprout are documented in this file.
 ### Changed
 - **Guest promise jobs now run (`@sprout-build/core`, #84):** QuickJS pending jobs (guest `await` continuations) are drained under the normal CPU/memory budget after each user event dispatch and after a host action result is delivered, then the card re-renders if state changed. Previously `async` event handlers never resumed after their first `await`. Resumed code runs with no privileged origin (`host.*` and `useShared` writes stay limited to the synchronous part of user event handlers).
 
+### Documentation
+- **Host CSS ordering (`@sprout-build/react`, #86):** Documented Sprout's existing cascade layers (`sprout-host` base defaults, `sprout-guest` card styles, unlayered frame chrome) and how hosts must order or scope global resets (`@layer reset, base, sprout-host, sprout-guest;`, or `:where(...):not(:where([data-sprout-root] *))`). Sprout's CSS is unchanged: unlayered host rules beat any layered CSS, so no Sprout-side layer can win over them, and un-layering card CSS would break hosts that rely on today's ordering.
+
 ## [0.0.3] - 2026-12-15
 
 ### Fixed

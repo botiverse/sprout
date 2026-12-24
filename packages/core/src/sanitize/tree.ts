@@ -502,6 +502,7 @@ export function sanitizeV2Frame(
     stateSeq: options.stateSeq,
     ...(options.messageId !== undefined ? { messageId: options.messageId } : {}),
     ...(options.sourceHash !== undefined ? { sourceHash: options.sourceHash } : {}),
+    idScope: scopePrefix,
     root,
     pendingStates: options.pendingStates,
     pendingNodeIds: options.pendingNodeIds,
@@ -538,6 +539,7 @@ export function toStaticTreeSnapshot(frame: V2SurfaceFrame): StaticTreeSnapshot 
     stateSeq: frame.stateSeq,
     ...(frame.messageId !== undefined ? { messageId: frame.messageId } : {}),
     ...(frame.sourceHash !== undefined ? { sourceHash: frame.sourceHash } : {}),
+    ...(frame.idScope !== undefined ? { idScope: frame.idScope } : {}),
     root: rootEl,
   };
 }

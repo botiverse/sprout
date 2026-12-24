@@ -46,6 +46,11 @@ export interface V2SurfaceFrame {
   readonly stateSeq: number;
   readonly messageId?: string;
   readonly sourceHash?: string;
+  /**
+   * Per-surface prefix the sanitizer prepended to author `id` / `name` / id-ref values (e.g.
+   * `"spv2_1_"`). Renderers strip it to recover the author's own id (`data-sprout-id`).
+   */
+  readonly idScope?: string;
   readonly root: readonly ProtocolVNode[];
   readonly pendingStates: readonly string[];
   readonly pendingNodeIds: readonly string[];

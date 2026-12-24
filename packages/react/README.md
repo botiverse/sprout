@@ -36,6 +36,21 @@ const id = getSproutNodeId(event.target as Element); // nearest annotated elemen
 const el = findSproutNode(hostWrapper, id);            // Element | null
 ```
 
+### Author ids (`data-sprout-id`, `toDomId` / `fromDomId`)
+
+Author-written `id`s are scoped twice in the DOM (per runtime session and per mount, e.g. `sp_3f…_r1_spv2_4_email`) so cards can never collide with each other or with host ids; `<label htmlFor>`, `aria-*` id refs, `href="#id"`, and SVG `url(#id)` are rewritten consistently. The scoped value is not stable across reloads, so every element with an author id also carries the author's own id as `data-sprout-id="email"` (always on). Helpers:
+
+```ts
+import { findSproutElement, fromDomId, getSproutAuthorId, toDomId } from "@sprout-build/react/view";
+
+findSproutElement(container, "email"); // Element | null (stable across reloads)
+getSproutAuthorId(element);            // "email" | null
+toDomId(container, "email");           // current scoped DOM id, e.g. for building a URL fragment
+fromDomId(container, element.id);      // "email"
+```
+
+Frames and static snapshots carry the runtime prefix as `idScope` so the author id is recovered exactly (snapshots saved by older versions fall back to stripping the default `spv2_<n>_` prefix).
+
 ## Peer Dependencies
 
 - `react` `^19`

@@ -45,6 +45,8 @@ export interface StaticRenderableFrame {
   readonly pendingStates?: readonly string[];
   readonly pendingNodeIds?: readonly string[];
   readonly lockedStates?: readonly string[];
+  /** Runtime author-id prefix (see `V2SurfaceFrame.idScope`). */
+  readonly idScope?: string;
 }
 
 export interface SproutStaticViewProps {
@@ -193,6 +195,7 @@ function StaticTreeBody({
     options.scopePrefix,
     options.dropAuthorStyle,
     options.nodeIds,
+    options.idScope,
     options.allowedImageOrigins,
     options.pendingNodeIds,
     options.stagePendingNodeIds,
@@ -476,6 +479,7 @@ export function SproutStaticView(props: SproutStaticViewProps): ReactNode {
     linksHeld,
     scopePrefix,
     dropAuthorStyle,
+    idScope: inspected.idScope,
   };
 
   useIsoLayoutEffect(() => {
